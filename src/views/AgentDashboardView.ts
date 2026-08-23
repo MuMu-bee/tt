@@ -83,7 +83,6 @@ const STATUS_LABELS: Record<TaskStatus, string> = {
 };
 
 const DAY_IN_MILLISECONDS = 24 * 60 * 60 * 1000;
-const DISPLAY_NAME = 'TT';
 
 export class AgentDashboardView extends ItemView {
 	private data: DashboardData | null = null;
@@ -647,6 +646,8 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 					r.createSpan({ cls: 'agent-dashboard-health-label', text: row.label });
 					r.createSpan({ cls: 'agent-dashboard-health-value', text: row.value });
 				});
+			} catch (error) {
+				showActionError(error);
 			} finally {
 				patrolBtn.disabled = false;
 				patrolBtn.setText('运行巡检');
@@ -915,16 +916,18 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 
 		try {
 			const taskId = await this.researchService.submit(query, createRequestContext('user'));
-			/* 轮询任务状态直到终态（上限 60 秒），代替固定等待 */
+			/* 轮询任务状态直到终态（上限 60 秒），代替固定等待；视图关闭即停止，避免对已卸载 DOM 继续写入 */
 			const deadline = Date.now() + 60_000;
-			while (Date.now() < deadline) {
+			while (Date.now() < deadline && !this.isClosed && taskList.isConnected) {
 				const task = await this.researchService.getStatus(taskId, createRequestContext('user'));
 				if (!task || task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') {
 					break;
 				}
 				await new Promise((resolve) => setTimeout(resolve, 500));
 			}
-			await this.loadResearchTasks(taskList);
+			if (!this.isClosed && taskList.isConnected) {
+				await this.loadResearchTasks(taskList);
+			}
 		} catch (error) {
 			new Notice(`研究失败：${this.getErrorMessage(error)}`);
 		} finally {
@@ -1009,12 +1012,13 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 		nav.createEl('p', { cls: 'agent-dashboard-nav-label', text: '工作区' });
 		const navButtons: HTMLButtonElement[] = [];
 
-		NAV_ITEMS.forEach((item, index) => {
+		NAV_ITEMS.forEach((item) => {
+			const isActive = item.target !== null && item.target === this.activePage;
 			const button = nav.createEl('button', {
-				cls: `agent-dashboard-nav-item${index === 0 ? ' is-active' : ''}`,
+				cls: `agent-dashboard-nav-item${isActive ? ' is-active' : ''}`,
 				attr: {
 					type: 'button',
-					'aria-pressed': index === 0 ? 'true' : 'false',
+					'aria-pressed': isActive ? 'true' : 'false',
 				},
 			});
 			const icon = button.createSpan({
@@ -1033,11 +1037,15 @@ this.registerDomEvent(button, 'click', () => {
 					});
 					this.activeViewLabelEl?.setText(item.label);
 					if (item.label === '设置') {
-						/* 打开 Obsidian 设置并定位到本插件 */
-						const setting = (this.app as unknown as { setting: { open: () => void; openTabById?: (id: string) => void } }).setting;
-						setting.open();
-						setting.openTabById?.('agent-dashboard');
-						this.setFeedback('已打开插件设置。');
+						/* 打开 Obsidian 设置并定位到本插件（app.setting 未在官方类型中声明，按内部 API 安全访问） */
+						const setting = (this.app as unknown as { setting?: { open?: () => void; openTabById?: (id: string) => void } }).setting;
+						if (setting?.open) {
+							setting.open();
+							setting.openTabById?.('agent-dashboard');
+							this.setFeedback('已打开插件设置。');
+						} else {
+							this.setFeedback('无法直接打开设置，请从 Obsidian 设置中手动进入。');
+						}
 						return;
 					}
 					if (item.target) {
@@ -1064,7 +1072,8 @@ this.registerDomEvent(button, 'click', () => {
 		const title = header.createDiv({ cls: 'agent-dashboard-toolbar-title' });
 		title.createEl('strong', { text: '智能体工作台' });
 		title.createSpan({ cls: 'agent-dashboard-toolbar-divider', attr: { 'aria-hidden': 'true' } });
-		this.activeViewLabelEl = title.createSpan({ text: '总览' });
+		const activeNavItem = NAV_ITEMS.find((item) => item.target === this.activePage);
+		this.activeViewLabelEl = title.createSpan({ text: activeNavItem?.label ?? '总览' });
 
 		const actions = header.createDiv({ cls: 'agent-dashboard-toolbar-actions' });
 		const search = actions.createEl('label', { cls: 'agent-dashboard-search' });
@@ -1138,7 +1147,7 @@ this.registerDomEvent(button, 'click', () => {
 		const copy = welcome.createDiv();
 		copy.createSpan({ cls: 'agent-dashboard-date-label', text: this.formatDate(new Date()) });
 		const welcomeTitle = copy.createEl('h1', { attr: { id: 'agent-dashboard-welcome-title' } });
-		welcomeTitle.setText(`${this.greeting()}，${DISPLAY_NAME}`);
+		welcomeTitle.setText(`${this.greeting()}，欢迎回来`);
 		copy.createEl('p', { text: '这里是你的智能体工作概览。今天专注于最重要的事。' });
 
 		const status = welcome.createDiv({ cls: 'agent-dashboard-quiet-status' });

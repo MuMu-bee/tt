@@ -61,7 +61,7 @@ export function renderWorkbench(host: WorkbenchPageHost, parent: HTMLElement): v
 	renderPersistenceBanner(host);
 
 	const organize = host.organize;
-	const isAnyEnabled = organize && typeof organize === 'object' && 'plan' in organize;
+	const isAnyEnabled = organize.isAnyRuleEnabled();
 	if (!isAnyEnabled) {
 		const guideEl = card.createDiv({ cls: 'agent-dashboard-organize-guide' });
 		guideEl.createSpan({ text: '💡 提示：生成整理方案前，请先在' });

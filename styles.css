@@ -2318,14 +2318,6 @@
 	white-space: nowrap;
 }
 
-.agent-dashboard-project-card__ep {
-	color: var(--text-faint);
-	font-size: 10px;
-	font-family: var(--font-monospace);
-	letter-spacing: 0.4px;
-	white-space: nowrap;
-}
-
 .agent-dashboard-project-card__body {
 	display: flex;
 	flex-direction: column;
@@ -2852,12 +2844,6 @@
 .agent-dashboard-project-dot.dot-purple { background: var(--pt-accent); }
 .agent-dashboard-project-dot.dot-green { background: var(--pt-new); }
 .agent-dashboard-project-dot.dot-muted { background: var(--pt-muted); }
-
-.agent-dashboard-project-card__ep {
-	font-size: 11px;
-	letter-spacing: .08em;
-	color: var(--pt-muted);
-}
 
 .agent-dashboard-project-card__name {
 	font-size: 20px;

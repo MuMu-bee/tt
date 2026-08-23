@@ -88,11 +88,16 @@ test('non-md files are skipped during indexing', async () => {
 		'note.md': '读书',
 		'note.txt': '心得',
 	});
+	// First search builds the index from the .md note only (1 index batch + 1 query embed).
 	await search.search({ text: '读书', limit: 5 }, ctx());
-	// Only the .md note should have been embedded into the index.
+	const callsAfterFirst = embedding.embedCalls;
+	assert.equal(callsAfterFirst, 2);
+
+	// "心得" exists only in note.txt, which must never be embedded into the
+	// index: the query embed runs (1 more call) but no result can come back.
 	const secondRun = await search.search({ text: '心得', limit: 5 }, ctx());
-	assert.ok(Array.isArray(secondRun));
-	void embedding;
+	assert.equal(embedding.embedCalls, callsAfterFirst + 1);
+	assert.deepEqual(secondRun, []);
 });
 
 test('index is built lazily and only increments for new paths', async () => {

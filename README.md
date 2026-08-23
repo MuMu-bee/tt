@@ -207,7 +207,7 @@ tests/
 - 后台研究任务不支持排队/暂停（可取消与重试）
 - Hermes 记忆发布（MemoryPublishService）尚未接入 UI/命令
 - 桌面 smoke test 尚未在真实 Obsidian 环境中运行
-- 当前 workflow 只在 tag push 时发布，`main`/PR 没有 CI 门禁
+- CI（`.github/workflows/ci.yml`）在 `main` push 和 PR 上运行 test/build/lint；Release workflow 在 tag push 时发布
 - 移动端不支持
 
 ## 许可证

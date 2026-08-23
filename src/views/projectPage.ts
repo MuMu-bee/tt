@@ -286,7 +286,6 @@ function renderProjectCard(host: ProjectPageHost, grid: HTMLElement, result: Pro
 	const groupLabel = top.createDiv({ cls: 'agent-dashboard-project-card__group' });
 	groupLabel.createSpan({ cls: 'agent-dashboard-project-dot dot-' + group.dotColor });
 	groupLabel.createSpan({ cls: 'agent-dashboard-project-card__group-name', text: parseGroupName(group.name, group.order).name });
-	top.createSpan({ cls: 'agent-dashboard-project-card__ep', text: 'NO EP.' });
 
 	const body = card.createDiv({ cls: 'agent-dashboard-project-card__body' });
 	body.createEl('strong', { cls: 'agent-dashboard-project-card__name', text: snapshot.fullName });
