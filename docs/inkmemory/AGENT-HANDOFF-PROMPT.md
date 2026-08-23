@@ -47,14 +47,14 @@
 - **每日热点**：6 条热点卡片，排名 + 分类标签 + 热度数据
 - **页面切换**：8 页面导航（总览/知识库/知识星图/任务与计划/项目追踪/每日热点/对话/设置），`showPage()` 机制
 - **CSS 重写**：使用 Obsidian 原生 CSS 变量替代自定义 `--agent-*` 变量，自动跟随主题
-- **测试 144/144**（`npm test`）；`npm run build` 通过；`npm run lint` 0 error（存在既有 warning）；测试另覆盖 `parseReleaseNotes`（严格格式 / 上限 3 个版本 / pipe 兜底）
+- **测试 145/145**（`npm test`）；`npm run build` 通过；`npm run lint` 0 error（存在既有 warning）；测试另覆盖 `parseReleaseNotes`（严格格式 / 上限 3 个版本 / pipe 兜底）
 - 当前没有本次审查范围内的真实 Obsidian 桌面 smoke test 证据；不能把 Node 测试结果当作桌面验证
 - 当前 `main` 已推送到 GitHub；`0.1.0` Release 仍来自旧 tag `3f7ffc2`
 
 ### 尚未完成 / 已知缺口（截至 2026-08-17，基于 HEAD `edbb9b2`）
 1. **真实桌面 smoke test 未跑**：40 项人工验证清单见 `docs/inkmemory/DESKTOP-SMOKE-TEST-CHECKLIST.md`，需在真实 Obsidian 中逐项验证
 2. **知识星图连接数据取决于笔记内容**：星图使用真实 `[[wikilinks]]` 数据，若笔记间无链接则星图只有孤立节点
-3. **每日热点已接真实 API**（vvhan 聚合 + 知乎热榜，双源轮换），失败时显示失败提示而非模拟数据
+3. **每日热点已接真实 API**（vvhan 聚合 + 知乎热榜，双源轮换）：页面先渲染 3 条标注"示例数据"的占位条目，随后异步加载真实数据并替换；加载失败时显示失败提示而非保留模拟数据
 4. **lint 有既有 warning**（既有代码；数量以实际运行 `npm run lint` 为准）
 5. **持久化**：Proposal/Approval 为 Vault 单端 JSONL；Audit 为双端（Vault + 插件数据目录镜像）；审计落盘/镜像失败会标记 `pending-compensation`，可在工作台审计区重试
 6. **后台研究为基础版**：支持搜索网络生成报告、任务取消与重试；排队/暂停未实现
@@ -65,7 +65,7 @@
 11. **scope/Proposal 仍需加固**：WriteService 未完整验证 `scope_snapshot`，Proposal 未保存原始 scope snapshot，apply 时会重建为 file scope
 12. **Audit/JSONL 并发与恢复仍需加固**：同文件 read-modify-write、restore 失败重试、Audit retry 失败后的 pending 保留、双端镜像恢复尚未形成完整闭环
 13. **semantic scope 与增量更新仍有缺口**：内容修改 hash、tag scope、includes 和 prefix 边界需要补充实现与测试
-14. **CI 门禁未建立**：当前 workflow 仅处理 tag 发布，PR/main 没有自动测试门禁，`main` 也未启用 branch protection
+14. **CI 门禁已建立（基础）**：`.github/workflows/ci.yml` 在 `main` push 和 PR 上自动运行 test/build/lint；`main` 尚未启用 branch protection；Release workflow 在 tag push 时发布
 
 ## 四、技术栈与架构
 
@@ -126,7 +126,7 @@ Vault Markdown
 ## 六、接手后的标准动作
 
 1. **读代码**：先读第三节列出的关键文件，再读 `docs/inkmemory/PDR.md`、`TECHNICAL-DESIGN.md`、`PERSISTENCE-RUNTIME-INTEGRATION-ARCHITECTURE.md`、`DESKTOP-SMOKE-TEST-CHECKLIST.md`
-2. **跑基线**：`npm test`、`npm run build`、`npm run lint`、`tsc --noEmit -skipLibCheck`、`git diff --check`，以实际输出为准；当前基线为 101/101、lint 0 error/22 warnings
+2. **跑基线**：`npm test`、`npm run build`、`npm run lint`、`tsc --noEmit -skipLibCheck`、`git diff --check`，以实际输出为准；当前基线为 145/145、lint 0 error/62 warnings
 3. **核验 runtime**：确认 `runtimeComposition.ts` 使用 JSONL 持久化 adapter、`main.ts` 单条 restore 路径、feature flags 默认关闭
 4. **检查部署**：在用户指定的真实 Obsidian Vault 中确认插件构建产物是否与最新源码一致；本文件不把历史机器路径当作当前部署证据
 5. **向用户确认**：让用户在真实 Obsidian 中打开工作台验证「整理工作台」区块；按当前 `DESKTOP-SMOKE-TEST-CHECKLIST.md` 逐步验证
@@ -136,9 +136,9 @@ Vault Markdown
 
 ```bash
 # 在当前 checkout 的仓库根目录执行
-npm test                      # 当前基线 101/101，以实际输出为准
+npm test                      # 当前基线 145/145，以实际输出为准
 npm run build                 # 生成 deploy/main.js（构建产物，gitignore）
-npm run lint                  # 当前基线 0 errors / 22 warnings，以实际输出为准
+npm run lint                  # 当前基线 0 errors / 62 warnings，以实际输出为准
 node node_modules/typescript/bin/tsc -noEmit -skipLibCheck
 git diff --check
 # 部署到 Obsidian（构建后）：
