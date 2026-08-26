@@ -2,7 +2,7 @@
 
 Obsidian 插件，为知识库提供只读索引、关键词优先搜索、整理计划 Proposal/Approval/Audit 基础安全写入链路和持久化恢复能力。
 
-> **当前状态快照（2026-08-19）**：`main` 当前 HEAD 为 `edca92e` 之后包含「GitHub 项目追踪」看板细节打磨（NEW 按版本分组、合并周报真正生效、卡片间距统一、工具栏响应式）；`npm test` 当前为 144/144；`npm run build` 通过；`npm run lint` 0 error（存在既有 warning）；真实 Obsidian 桌面 smoke test 尚未执行。最新 Release `0.1.0` 的 tag 为 `3f7ffc2`，早于当前 `main`。
+> **当前状态快照（2026-08-26）**：`main` 当前 HEAD 为 `005d959`（PR #5 合并），包含「GitHub 项目追踪」地址/名称/批量添加与知识图谱 Cytoscape 重构（交互拖拽手感、类型分组、标签显示三项优化已出方案、待实施）；`npm test` 当前为 153/153；`npm run build` 通过；`npm run lint` 0 error（63 个既有 warning）；项目追踪新增功能已完成真实 Obsidian 桌面验证（备份 → 部署 → 完整重启 → 页面验证），其余 40 项清单见 [`DESKTOP-SMOKE-TEST-CHECKLIST.md`](docs/inkmemory/DESKTOP-SMOKE-TEST-CHECKLIST.md)。最新 Release `0.1.0` 的 tag 为 `3f7ffc2`，早于当前 `main`。
 >
 > 本 README 只描述当前实现摘要。历史基线和目标设计文档不等同于当前状态，详见 [`AGENT-HANDOFF-PROMPT.md`](docs/inkmemory/AGENT-HANDOFF-PROMPT.md)。
 
@@ -11,7 +11,7 @@ Obsidian 插件，为知识库提供只读索引、关键词优先搜索、整�
 - **版本号**：0.1.0
 - **桌面专用**：`isDesktopOnly: true`（暂不支持移动端）
 - **内部包名**：`agent-dashboard`（历史遗留，产品已更名为墨忆台）
-- **分支**：`main`（PR #1、PR #2 均已合并）
+- **分支**：`main`（PR #1–#5 均已合并）
 - **基线提交**：`5586f4a feat: add v0.2 hybrid search and safe writes`（后续版本均在其上迭代）
 
 ## 核心能力
@@ -63,6 +63,13 @@ OrganizePlan
 - 增量识别：使用基线（`lastSeenAt`、`knownReleaseTags`、`seenCommits`、`seenIssues`、`starHistory`）对比本次检查结果；失败请求不会推进基线。
 - 笔记沉淀：每项目 `Projects/<owner>-<repo>.md` 变更日志 + `Projects/项目追踪索引.md` 全局索引，经 `WorkbenchWriteService` 写入。
 - 设置：项目追踪页工具栏「设置」打开专用 Modal，包含 AI 摘要模型、GitHub Token、自动检查频率、优先级分组、项目启停/系列/独立 Token。
+- 添加项目：支持完整地址（`https://github.com/所有者/仓库名`）、简写（`所有者/仓库名`）、SSH 形式，自动清理 `.git`、`/tree/…`、查询参数等尾巴；可多行批量添加，每行一个；支持 `名称 | 地址` 自定义显示名。添加后自动复查拉取，确定不存在的仓库（404）自动移除并提示，限流/网络类失败保留项目不误删。
+
+### 知识图谱（知识星图）
+
+- 基于 Cytoscape.js 重构的交互式知识图谱视图（`src/views/knowledgeGraph/`）：节点 = 笔记、边 = `[[wikilinks]]` 双向链接，支持力导向布局、缩放平移、节点拖拽；未解析的链接生成 stub 节点，保证边不静默丢失（数据源：索引 `getGraphData()`）。
+- 图谱透镜筛选与底部统计沿用旧能力；节点数据来自真实笔记链接，笔记间无链接时图谱以孤立节点呈现。
+- 已知待优化（方案已出、待实施）：大图交互拖拽手感、按类型分组、标签显示不全。
 
 ## 安全边界
 
@@ -148,17 +155,21 @@ npm run lint   # ESLint 检查
 - 纯前端，无后端依赖
 - Node.js 20+（开发环境）
 
-## 项目结构
+## 项目结构（仅列出核心文件）
 
 ```
 src/
   main.ts                          # 插件入口
-  settings.ts                      # 设置面板
+  settings.ts                      # 设置面板（含添加项目输入）
   application/
     contracts.ts                   # 数据结构和接口定义
     featureFlags.ts                # Feature flags
+    githubTracker.ts               # GitHub 仓库输入解析（地址/简写/批量/显示名）
+    graphTypes.ts                  # 知识图谱类型定义（GraphData/Node/Edge）
     persistenceContracts.ts        # 持久化状态契约
     requestContext.ts              # 请求上下文
+  data/
+    dashboardTypes.ts              # 看板数据类型与默认追踪项目
   domain/
     vault-document.ts              # Vault 文档解析
   services/
@@ -172,6 +183,8 @@ src/
     proposalApplyService.ts        # Apply 服务（含 hash 校验）
     persistenceGate.ts             # 持久化状态门控
     auditService.ts                # 审计服务
+    projectTracker.ts              # GitHub 项目追踪（拉取/基线/刷新）
+    projectReportService.ts        # 项目追踪笔记沉淀
     scopeService.ts                # 范围控制
   adapters/
     obsidianVaultReader.ts         # 只读 Vault 适配器
@@ -181,7 +194,7 @@ src/
     jsonlApprovalStore.ts          # Approval JSONL 持久化
     jsonlAuditStore.ts             # Audit JSONL 持久化
     jsonlAuditSink.ts              # AuditSink 适配
-    in-memory-vault-index.ts       # 内存索引
+    in-memory-vault-index.ts       # 内存索引（含图谱数据 getGraphData）
     unavailableSemanticSearch.ts   # 语义搜索降级
   ports/
     proposalPort.ts                # Proposal 抽象边界
@@ -189,8 +202,19 @@ src/
     auditStore.ts                  # Audit 抽象边界
     writePort.ts                   # 写入抽象边界
     persistencePort.ts             # 持久化恢复抽象
+    indexPort.ts                   # 索引抽象边界（含 getGraphData）
   views/
     AgentDashboardView.ts          # Dashboard 视图
+    projectPage.ts                 # 项目追踪页
+    knowledgeGraph/
+      cytoscapeView.ts             # 知识图谱 Cytoscape 视图
+      layoutSettings.ts            # 图谱布局配置
+      stylesheet.ts                # 图谱样式
+  ui/
+    addTrackedProjects.ts          # 添加项目（批量/名称|地址）共享逻辑
+    ProjectTrackerSettingsModal.ts # 项目追踪设置 Modal
+  types/
+    cytoscape-cola.d.ts            # Cytoscape cola 布局类型声明
   utils/
     sha256.ts                      # 跨平台 SHA-256
 tests/
@@ -206,7 +230,8 @@ tests/
 - semantic 索引尚未按内容 hash 增量更新，tag scope 和 includes 边界仍需补强
 - 后台研究任务不支持排队/暂停（可取消与重试）
 - Hermes 记忆发布（MemoryPublishService）尚未接入 UI/命令
-- 桌面 smoke test 尚未在真实 Obsidian 环境中运行
+- 知识图谱三项优化（交互拖拽手感、类型分组、标签显示）方案已出，尚未实施
+- 完整 40 项桌面 smoke test 清单尚未逐项执行（项目追踪功能已于 2026-08-26 完成真实桌面验证）
 - CI（`.github/workflows/ci.yml`）在 `main` push 和 PR 上运行 test/build/lint；Release workflow 在 tag push 时发布
 - 移动端不支持
 
