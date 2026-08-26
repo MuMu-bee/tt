@@ -1,7 +1,7 @@
-import { App, Modal, Notice, Setting, TextComponent } from 'obsidian';
+import { App, Modal, Notice, Setting, TextAreaComponent } from 'obsidian';
 import type AgentDashboardPlugin from '../main';
 import type { ProjectDotColor } from '../data/dashboardTypes';
-import { parseRepoFullName } from '../application/githubTracker';
+import { addTrackedProjects } from './addTrackedProjects';
 
 const COLOR_OPTIONS: Record<ProjectDotColor, string> = {
 	red: '红',
@@ -242,31 +242,26 @@ export class ProjectTrackerSettingsModal extends Modal {
 			});
 		});
 
-		let repoInput: TextComponent | null = null;
+		let repoInput: TextAreaComponent | null = null;
+		const submitRepo = (): void => {
+			void addTrackedProjects(this.plugin, repoInput?.getValue() ?? '', () => this.rerender()).then(() => {
+				if (repoInput) repoInput.setValue('');
+			});
+		};
 		new Setting(parent)
-			.addText((text) => {
+			.addTextArea((text) => {
 				repoInput = text;
-				text.setPlaceholder('所有者/仓库名');
+				text.inputEl.rows = 2;
+				text.inputEl.classList.add('agent-dashboard-add-input');
+				text.setPlaceholder('GitHub 地址或 所有者/仓库名，每行一个，可批量添加\n支持「名称 | 地址」格式');
+				text.inputEl.addEventListener('keydown', (event) => {
+					if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+						event.preventDefault();
+						submitRepo();
+					}
+				});
 			})
-			.addButton((button) => button.setButtonText('添加').onClick(() => {
-				const value = repoInput?.getValue().trim() ?? '';
-				if (!value) return;
-				try {
-					parseRepoFullName(value);
-				} catch (error) {
-					new Notice(error instanceof Error ? error.message : '仓库格式不正确');
-					return;
-				}
-				if (!projects.some((project) => project.repo === value)) {
-					projects.push({ repo: value, groupId: this.firstGroupId(), enabled: true, series: '', token: '', useGlobalToken: true });
-					void (async () => {
-						await this.plugin.saveSettings();
-						this.rerender();
-					})();
-				} else {
-					this.rerender();
-				}
-			}));
+			.addButton((button) => button.setButtonText('添加').onClick(submitRepo));
 	}
 
 	private renderFooter(parent: HTMLElement): void {

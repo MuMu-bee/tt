@@ -262,7 +262,7 @@ function matchesBoard(host: ProjectPageHost, result: ProjectCheckResult, setting
 	if (state.series && (result.project.series || '未分类') !== state.series) return false;
 	if (state.search.trim()) {
 		const query = state.search.trim().toLowerCase();
-		const haystack = (result.project.repo + ' ' + (result.project.series || '') + ' ' + result.snapshot.description).toLowerCase();
+		const haystack = (result.project.repo + ' ' + (result.project.name || '') + ' ' + (result.project.series || '') + ' ' + result.snapshot.description).toLowerCase();
 		if (!haystack.includes(query)) return false;
 	}
 	return true;
@@ -280,20 +280,27 @@ function projectStatus(result: ProjectCheckResult, staleAfterDays: number): Proj
 
 function renderProjectCard(host: ProjectPageHost, grid: HTMLElement, result: ProjectCheckResult, group: ProjectGroup): void {
 	const { snapshot } = result;
-	const card = grid.createEl('article', { cls: 'agent-dashboard-project-card' });
+	const card = grid.createEl('article', { cls: 'agent-dashboard-project-card' + (snapshot.error ? ' has-error' : '') });
 
 	const top = card.createDiv({ cls: 'agent-dashboard-project-card__top' });
 	const groupLabel = top.createDiv({ cls: 'agent-dashboard-project-card__group' });
 	groupLabel.createSpan({ cls: 'agent-dashboard-project-dot dot-' + group.dotColor });
 	groupLabel.createSpan({ cls: 'agent-dashboard-project-card__group-name', text: parseGroupName(group.name, group.order).name });
 
+	if (snapshot.error) {
+		const banner = card.createDiv({ cls: 'agent-dashboard-project-card__error' });
+		banner.createSpan({ text: snapshot.error });
+	}
+
 	const body = card.createDiv({ cls: 'agent-dashboard-project-card__body' });
-	body.createEl('strong', { cls: 'agent-dashboard-project-card__name', text: snapshot.fullName });
+	body.createEl('strong', { cls: 'agent-dashboard-project-card__name', text: result.project.name || snapshot.fullName });
 	const summaryRow = body.createDiv({ cls: 'agent-dashboard-project-card__summary' });
 	const vs = previousVersionTag(snapshot, result.previousBaseline);
-	summaryRow.createSpan({ cls: 'agent-dashboard-project-card__vs', text: 'vs ' + vs });
-	const summaryText = summaryRow.createSpan({ cls: 'agent-dashboard-project-card__summary-text', text: '正在生成摘要…' });
-	void loadVsSummary(host, result, summaryText);
+	summaryRow.createSpan({ cls: 'agent-dashboard-project-card__vs', text: 'vs ' + vs + (snapshot.error ? ' · 拉取失败' : '') });
+	const summaryText = summaryRow.createSpan({ cls: 'agent-dashboard-project-card__summary-text', text: snapshot.error ? '' : '正在生成摘要…' });
+	if (!snapshot.error) {
+		void loadVsSummary(host, result, summaryText);
+	}
 
 	const meta = card.createDiv({ cls: 'agent-dashboard-project-card__meta' });
 	meta.createSpan({ cls: 'agent-dashboard-project-card__stars', text: '★ ' + formatStars(snapshot.stars) });

@@ -14,8 +14,10 @@ import {
 	parseReleaseNotes,
 	parseRepoFullName,
 	parseRepoInfo,
+	parseRepoInput,
 	parseReleases,
 	previousVersionTag,
+	sameRepo,
 } from '../src/application/githubTracker.ts';
 import { normalizeProjectTrackerSettings } from '../src/data/dashboardTypes.ts';
 import type { RepoSnapshot } from '../src/data/dashboardTypes.ts';
@@ -28,6 +30,39 @@ test('parseRepoFullName rejects invalid formats', () => {
 	assert.throws(() => parseRepoFullName('DeepTutor'), /所有者\/仓库名/);
 	assert.throws(() => parseRepoFullName('HKUDS/Deep Tutor'), /所有者\/仓库名/);
 	assert.throws(() => parseRepoFullName(''), /所有者\/仓库名/);
+});
+
+test('parseRepoInput accepts full GitHub URLs with scheme, www and trailing slash', () => {
+	assert.deepEqual(parseRepoInput('https://github.com/HKUDS/DeepTutor'), { owner: 'hkuds', repo: 'deeptutor' });
+	assert.deepEqual(parseRepoInput('http://www.github.com/Owner/Repo/'), { owner: 'owner', repo: 'repo' });
+});
+
+test('parseRepoInput accepts bare owner/repo and lowercases it', () => {
+	assert.deepEqual(parseRepoInput('HKUDS/DeepTutor'), { owner: 'hkuds', repo: 'deeptutor' });
+	assert.deepEqual(parseRepoInput('  Owner/Repo  '), { owner: 'owner', repo: 'repo' });
+});
+
+test('parseRepoInput strips .git suffix, query, hash and deep paths', () => {
+	assert.deepEqual(parseRepoInput('git@github.com:a/b.git'), { owner: 'a', repo: 'b' });
+	assert.deepEqual(parseRepoInput('https://github.com/a/b.git'), { owner: 'a', repo: 'b' });
+	assert.deepEqual(parseRepoInput('https://github.com/a/b?tab=readme'), { owner: 'a', repo: 'b' });
+	assert.deepEqual(parseRepoInput('https://github.com/a/b#readme'), { owner: 'a', repo: 'b' });
+	assert.deepEqual(parseRepoInput('https://github.com/a/b/tree/main'), { owner: 'a', repo: 'b' });
+	assert.deepEqual(parseRepoInput('https://github.com/a/b/issues/5'), { owner: 'a', repo: 'b' });
+});
+
+test('parseRepoInput rejects empty and owner-only inputs', () => {
+	assert.throws(() => parseRepoInput(''), /请填写 GitHub 仓库地址/);
+	assert.throws(() => parseRepoInput('   '), /请填写 GitHub 仓库地址/);
+	assert.throws(() => parseRepoInput('https://github.com/OnlyOwner'), /请填写 GitHub 仓库地址/);
+	assert.throws(() => parseRepoInput('random text'), /所有者\/仓库名/);
+});
+
+test('sameRepo compares repo strings case-insensitively', () => {
+	assert.equal(sameRepo('HKUDS/DeepTutor', 'hkuds/deeptutor'), true);
+	assert.equal(sameRepo('a/b', 'a/b'), true);
+	assert.equal(sameRepo('a/b', 'a/c'), false);
+	assert.equal(sameRepo('a/b', 'A/B/'), false);
 });
 
 test('parseRepoInfo extracts basic repo info', () => {

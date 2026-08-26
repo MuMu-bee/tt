@@ -178,6 +178,7 @@ export class ProjectReportService {
 		const frontmatter = [
 			'---',
 			'repo: ' + escapeYamlValue(project.repo),
+			...(project.name ? ['name: ' + escapeYamlValue(project.name)] : []),
 			'group: ' + escapeYamlValue(group?.name ?? project.groupId),
 			'series: ' + escapeYamlValue(project.series || '未分类'),
 			'stars: ' + String(snapshot.stars),
