@@ -23,7 +23,7 @@ import { ImageUnderstandModal } from '../ui/ImageUnderstandModal';
 import { VisionService } from '../services/visionService';
 import { createRequestContext, type RequestContext } from '../application/requestContext';
 import { SearchService } from '../services/searchService';
-import { renderGraphCanvas } from './graphCanvas';
+import { createKnowledgeGraph, type KnowledgeGraphController } from './knowledgeGraph/cytoscapeView';
 import { renderChatPage } from './chatPage';
 import { renderProjectTracker, generateProjectReport, type ProjectPageHost, type ProjectBoardState, DEFAULT_PROJECT_BOARD_STATE } from './projectPage';
 import { renderWorkbench, type WorkbenchPageHost } from './workbenchPage';
@@ -144,8 +144,14 @@ private liveLabelEl: HTMLSpanElement | null = null;
 	private organizeBusy = false;
 	private chatMessagesEl: HTMLElement | null = null;
 	/** 项目追踪：AI 中文摘要现在持久化到 CacheStore（按仓库名）。 */
-	/** 知识星图 canvas 的刷新回调：切换到星图页时重新布局（页面隐藏时初始化会得到 0 尺寸）。 */
-	private graphRefreshCallback: (() => void) | null = null;
+	/** 知识星图 Cytoscape 控制器：懒加载（首次切到星图页才创建）。 */
+	private graphController: KnowledgeGraphController | null = null;
+	/** 星图页画布挂载点（renderGraphPageShell 创建，ensureGraph 消费）。 */
+	private graphCanvasHost: HTMLElement | null = null;
+	/** 星图页搜索框（静态骨架的一部分，ensureGraph 时接上）。 */
+	private graphSearchInput: HTMLInputElement | null = null;
+	/** 星图数据缓存：索引版本不变则不重算。 */
+	private graphDataCache: { version: number; data: import('../application/graphTypes').GraphData } | null = null;
 
 constructor(
 			leaf: WorkspaceLeaf,
@@ -213,7 +219,10 @@ constructor(
 	protected onClose(): Promise<void> {
 		this.isClosed = true;
 		this.lifecycleToken += 1;
-		this.graphRefreshCallback = null;
+		this.graphController?.dispose();
+		this.graphController = null;
+		this.graphPreviewController?.dispose();
+		this.graphPreviewController = null;
 		this.clearRefreshTimer();
 		this.refreshPromise = null;
 		this.contentEl.empty();
@@ -302,6 +311,14 @@ constructor(
 	private render(): void {
 		this.contentEl.empty();
 		this.contentEl.addClass('agent-dashboard-view');
+		/* DOM 即将重建：旧的 Cytoscape 实例挂在将清除的容器上，必须释放；
+		 * 星图页是懒加载的，下次切到该页时会用新的 canvasHost 重新创建。 */
+		this.graphController?.dispose();
+		this.graphController = null;
+		this.graphPreviewController?.dispose();
+		this.graphPreviewController = null;
+		this.graphCanvasHost = null;
+		this.graphSearchInput = null;
 		this.taskListEl = null;
 		this.feedListEl = null;
 		this.taskFilterEmptyEl = null;
@@ -358,10 +375,10 @@ this.renderWelcome(overviewPage, data);
 			this.pageMap['agent-dashboard-research'] = researchPage;
 			this.renderResearchPage(researchPage);
 
-			/* ===== 知识星图页 ===== */
+			/* ===== 知识星图页（懒加载：首次切到该页才创建图，避免打开仪表盘被阻塞） ===== */
 			const graphPage = content.createDiv({ cls: 'agent-dashboard-page' });
 			this.pageMap['agent-dashboard-graph'] = graphPage;
-			this.renderGraphPage(graphPage, data);
+			this.renderGraphPageShell(graphPage);
 
 			/* ===== 每日热点页 ===== */
 			const hotPage = content.createDiv({ cls: 'agent-dashboard-page' });
@@ -550,6 +567,11 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 			this.activeViewLabelEl?.setText('知识星图');
 		});
 
+		/* 预览缩略图：独立小型 Cytoscape 实例（交互关闭，纯静态），
+		 * 像 Obsidian 主页图谱预览那样展示真实网络。 */
+		const previewHost = graphCard.createDiv({ cls: 'agent-dashboard-graph-preview__canvas' });
+		this.renderGraphPreview(previewHost);
+
 		/* 最近更新（真实数据：按修改时间取最近 3 篇） */
 		const recentCard = leftStack.createEl('section', { cls: 'agent-dashboard-surface' });
 		const recentHeader = recentCard.createDiv({ cls: 'agent-dashboard-surface-header' });
@@ -655,69 +677,172 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 		});
 	}
 
-	private renderGraphPage(parent: HTMLElement, _data: DashboardData): void {
-		const graphData = this.lifecycle.getGraphData();
-		const nodeCount = graphData.stats.nodeCount || _data.vaultHealth.noteCount;
-		const edgeCount = graphData.stats.edgeCount;
-		const isolatedCount = graphData.stats.isolatedCount || 0;
+	/** 星图页静态骨架：按参考排版复刻——
+	 * 顶部代码注释标签 + 大标题 + 副标题 + LIVE VAULT 徽标，
+	 * 通栏搜索框，左侧 GRAPH LENS 筛选栏，右侧大画布（点阵网格），
+	 * 画布内右下角缩放控件，底部提示条 + 全局搜索框。
+	 * 不创建 Cytoscape 实例——首次切到该页时由 ensureGraph 懒创建。 */
+	private renderGraphPageShell(parent: HTMLElement): void {
+		const data = this.lifecycle.getGraphData();
+		const nodeCount = data.stats.nodeCount;
 
 		const shell = parent.createDiv({ cls: 'agent-dashboard-graph-page-shell' });
 
+		/* ===== 顶部信息区 ===== */
 		const header = shell.createDiv({ cls: 'agent-dashboard-graph-header' });
-		const headerText = header.createDiv();
-		headerText.createSpan({ cls: 'agent-dashboard-eyebrow', text: 'KNOWLEDGE GRAPH' });
+		const headerText = header.createDiv({ cls: 'agent-dashboard-graph-header__text' });
+		headerText.createSpan({ cls: 'agent-dashboard-graph-header__code', text: '// KNOWLEDGE GRAPH' });
 		headerText.createEl('h1', { text: '知识星图' });
-		headerText.createEl('p', { text: '基于笔记间真实 [[双向链接]] 的力导向图：拖拽移动节点，点击节点打开笔记，搜索框可定位节点。', attr: { style: 'font-size:13px;color:var(--text-muted);margin-top:4px;' } });
-		header.createSpan({ text: `LIVE VAULT · ${new Date().toISOString().slice(0, 10)}`, cls: 'agent-dashboard-graph-header__meta', attr: { style: 'font-size:12px;color:var(--text-muted);font-family:var(--font-monospace);' } });
+		headerText.createEl('p', { text: '像在 Obsidian 里一样探索真实双链：悬停看关系，点击聚焦邻居，双击进入文档。' });
+		header.createSpan({ text: `LIVE VAULT · ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`, cls: 'agent-dashboard-graph-header__badge' });
 
-		const container = shell.createDiv({ cls: 'agent-dashboard-graph-container' });
+		/* ===== 顶部通栏搜索框 ===== */
+		const topSearch = shell.createDiv({ cls: 'agent-dashboard-graph-topsearch' });
+		topSearch.createSpan({ cls: 'agent-dashboard-graph-topsearch__icon', text: '🔍' });
+		const searchInput = topSearch.createEl('input', { attr: { type: 'search', placeholder: `搜索 ${nodeCount} 个知识页…`, 'aria-label': '搜索图谱节点' } });
+		this.graphSearchInput = searchInput;
 
-		/* 搜索框 */
-		const search = container.createDiv({ cls: 'agent-dashboard-graph-search' });
-		search.createSpan({ text: '🔍' });
-		const searchInput = search.createEl('input', { attr: { type: 'search', placeholder: `搜索 ${nodeCount} 个知识页…`, 'aria-label': '搜索图谱节点' } });
-		search.createEl('kbd', { text: '/' });
+		/* ===== 主体：左侧筛选栏 + 右侧画布 ===== */
+		const body = shell.createDiv({ cls: 'agent-dashboard-graph-body' });
 
-		const canvas = container.createEl('canvas');
-		canvas.id = 'agent-dashboard-graph-canvas';
-
-		const emptyHint = container.createDiv({ cls: 'agent-dashboard-graph-empty', text: '暂无图谱数据：创建带 [[双向链接]] 的笔记后，这里会展示笔记间的关联网络。' });
-		emptyHint.hidden = graphData.nodes.length > 0;
-
-		/* 底部统计 */
-		const stats = container.createDiv({ cls: 'agent-dashboard-graph-stats' });
-		stats.createSpan({ text: `${nodeCount} 页面` });
-		const statsB = stats.createSpan();
-		statsB.createEl('b', { text: String(edgeCount) });
-		statsB.append(' 双链');
-		const statsC = stats.createSpan();
-		statsC.createEl('b', { text: String(isolatedCount) });
-		statsC.append(' 孤岛');
-
-		/* 右侧透镜 */
-		const lens = container.createDiv({ cls: 'agent-dashboard-graph-lens' });
+		/* ---- 左侧 GRAPH LENS 筛选栏 ---- */
+		const lens = body.createDiv({ cls: 'agent-dashboard-graph-lens' });
+		lens.createSpan({ cls: 'agent-dashboard-graph-lens__code', text: 'GRAPH LENS' });
 		lens.createEl('h3', { text: '图谱透镜' });
-		lens.createDiv({ cls: 'agent-dashboard-graph-lens__summary', text: `SHOWING ${nodeCount} / ${nodeCount}` });
 
-		/* 统计各类型节点数 */
-		const typeCounts: Record<string, number> = { wiki: 0, raw: 0, inbox: 0, note: 0 };
-		graphData.nodes.forEach((n) => { typeCounts[n.type] = (typeCounts[n.type] ?? 0) + 1; });
-		const typeColors: Record<string, string> = { wiki: 'var(--interactive-accent)', raw: 'var(--color-green)', inbox: 'var(--color-orange)', note: 'var(--color-purple, #5e5ce6)' };
-		const typeLabels: Record<string, string> = { wiki: 'Wiki 层', raw: 'Raw 素材', inbox: '收件箱', note: '笔记' };
+		const lensSummary = lens.createDiv({ cls: 'agent-dashboard-graph-lens__summary', text: `SHOWING ${nodeCount} / ${nodeCount}` });
+
+		/* 页面类型分组 */
+		lens.createSpan({ cls: 'agent-dashboard-graph-lens__group-label', text: 'PAGE TYPE' });
+		const typeCounts: Record<string, number> = { wiki: 0, raw: 0, inbox: 0, note: 0, stub: 0 };
+		data.nodes.forEach((n) => { typeCounts[n.type] = (typeCounts[n.type] ?? 0) + 1; });
+		const typeColors: Record<string, string> = { wiki: '#7BA688', raw: '#D4A574', inbox: '#B7824E', note: '#888580', stub: '#C9C3BA' };
+		const typeLabels: Record<string, string> = { wiki: '概念', raw: '素材', inbox: '收件箱', note: '笔记', stub: '悬空链接' };
+
+		let activeLens: string | null = null;
+		const lensItems: HTMLButtonElement[] = [];
+		const setLens = (type: string | null): void => {
+			activeLens = activeLens === type ? null : type;
+			lensItems.forEach((item) => {
+				const isActive = item.dataset.lensType === activeLens;
+				item.classList.toggle('is-active', isActive);
+				item.setAttr('aria-pressed', String(isActive));
+			});
+			this.graphController?.filterByType(activeLens);
+		};
 
 		Object.entries(typeCounts).forEach(([type, count]) => {
 			if (count === 0) return;
-			const item = lens.createDiv({ cls: 'agent-dashboard-graph-lens__item' });
+			const item = lens.createEl('button', {
+				cls: 'agent-dashboard-graph-lens__item',
+				attr: { type: 'button', 'data-lens-type': type, 'aria-pressed': 'false' },
+			});
 			item.createSpan({ cls: 'agent-dashboard-graph-lens__dot', attr: { style: `background:${typeColors[type] ?? 'var(--text-muted)'};` } });
-			item.createSpan({ text: typeLabels[type] ?? type });
+			item.createSpan({ cls: 'agent-dashboard-graph-lens__label', text: typeLabels[type] ?? type });
 			item.createSpan({ cls: 'agent-dashboard-graph-lens__count', text: String(count) });
+			lensItems.push(item);
+			this.registerDomEvent(item, 'click', () => setLens(type));
 		});
 
-		renderGraphCanvas(canvas, graphData.nodes, graphData.edges, searchInput, {
+		/* 知识状态分组（按是否有连接区分） */
+		lens.createSpan({ cls: 'agent-dashboard-graph-lens__group-label', text: 'KNOWLEDGE STATUS' });
+		const connectedCount = data.stats.nodeCount - data.stats.isolatedCount;
+		const activeItem = lens.createEl('button', {
+			cls: 'agent-dashboard-graph-lens__item',
+			attr: { type: 'button', 'data-lens-type': 'connected', 'aria-pressed': 'false' },
+		});
+		activeItem.createSpan({ cls: 'agent-dashboard-graph-lens__dot', attr: { style: 'background:#7BA688;' } });
+		activeItem.createSpan({ cls: 'agent-dashboard-graph-lens__label', text: '活跃' });
+		activeItem.createSpan({ cls: 'agent-dashboard-graph-lens__count', text: String(connectedCount) });
+		lensItems.push(activeItem);
+		this.registerDomEvent(activeItem, 'click', () => setLens('connected'));
+
+		const isolatedItem = lens.createEl('button', {
+			cls: 'agent-dashboard-graph-lens__item',
+			attr: { type: 'button', 'data-lens-type': 'isolated', 'aria-pressed': 'false' },
+		});
+		isolatedItem.createSpan({ cls: 'agent-dashboard-graph-lens__dot', attr: { style: 'background:#C9C3BA;' } });
+		isolatedItem.createSpan({ cls: 'agent-dashboard-graph-lens__label', text: '孤立' });
+		isolatedItem.createSpan({ cls: 'agent-dashboard-graph-lens__count', text: String(data.stats.isolatedCount) });
+		lensItems.push(isolatedItem);
+		this.registerDomEvent(isolatedItem, 'click', () => setLens('isolated'));
+
+		/* 小注 */
+		lens.createDiv({ cls: 'agent-dashboard-graph-lens__note', text: '节点大小代表连接数' });
+
+		/* ---- 右侧画布区 ---- */
+		const canvasArea = body.createDiv({ cls: 'agent-dashboard-graph-canvasarea' });
+
+		const emptyHint = canvasArea.createDiv({ cls: 'agent-dashboard-graph-empty', text: '暂无图谱数据：创建带 [[双向链接]] 的笔记后，这里会展示笔记间的关联网络。' });
+		emptyHint.hidden = data.nodes.length > 0;
+
+		/* 图谱画布容器（Cytoscape 挂载点，懒创建） */
+		const canvasHost = canvasArea.createDiv({ cls: 'agent-dashboard-graph-canvas-host' });
+		canvasHost.id = 'agent-dashboard-graph-canvas';
+		this.graphCanvasHost = canvasHost;
+
+		/* 画布内右下角缩放控件 */
+		const zoomBar = canvasArea.createDiv({ cls: 'agent-dashboard-graph-zoom' });
+		const zoomOut = zoomBar.createEl('button', { cls: 'agent-dashboard-graph-zoom__btn', attr: { type: 'button', 'aria-label': '缩小' } });
+		zoomOut.setText('−');
+		const zoomLabel = zoomBar.createSpan({ cls: 'agent-dashboard-graph-zoom__label', text: '100%' });
+		const zoomIn = zoomBar.createEl('button', { cls: 'agent-dashboard-graph-zoom__btn', attr: { type: 'button', 'aria-label': '放大' } });
+		zoomIn.setText('+');
+		this.registerDomEvent(zoomOut, 'click', () => this.graphController?.zoomBy(-0.1));
+		this.registerDomEvent(zoomIn, 'click', () => this.graphController?.zoomBy(0.1));
+		this.graphZoomLabel = zoomLabel;
+
+		/* ---- 底部提示条 + 统计（画布区底部居中） ---- */
+		const footer = canvasArea.createDiv({ cls: 'agent-dashboard-graph-footer' });
+		footer.createDiv({ cls: 'agent-dashboard-graph-hint', text: '选择一个节点，展开它的局部知识网络' });
+		const stats = footer.createDiv({ cls: 'agent-dashboard-graph-stats' });
+		const statsNodes = stats.createSpan();
+		statsNodes.createEl('b', { text: String(nodeCount) });
+		statsNodes.append(' 页面');
+		const statsEdges = stats.createSpan();
+		statsEdges.createEl('b', { text: String(data.stats.edgeCount) });
+		statsEdges.append(' 双链');
+		const statsStubs = stats.createSpan();
+		statsStubs.createEl('b', { text: String(data.stats.stubCount) });
+		statsStubs.append(' 悬空');
+		const statsIsolated = stats.createSpan();
+		statsIsolated.createEl('b', { text: String(data.stats.isolatedCount) });
+		statsIsolated.append(' 孤岛');
+
+		/* 统计/缩放联动更新 */
+		const updateStats = (c: { nodeCount: number; edgeCount: number; stubCount: number }): void => {
+			statsNodes.firstChild?.remove();
+			statsNodes.createEl('b', { text: String(c.nodeCount) });
+			statsEdges.firstChild?.remove();
+			statsEdges.createEl('b', { text: String(c.edgeCount) });
+			statsStubs.firstChild?.remove();
+			statsStubs.createEl('b', { text: String(c.stubCount) });
+			lensSummary.setText(`SHOWING ${c.nodeCount} / ${data.stats.nodeCount + data.stats.stubCount}`);
+			emptyHint.hidden = c.nodeCount > 0;
+		};
+
+		this.registerDomEvent(searchInput, 'input', () => {
+			this.graphController?.search(searchInput.value);
+		});
+
+		/* 记住统计刷新回调，供 ensureGraph 在数据变化时更新 */
+		this.graphStatsUpdater = updateStats;
+	}
+
+	private graphStatsUpdater: ((c: { nodeCount: number; edgeCount: number; stubCount: number }) => void) | null = null;
+	private graphZoomLabel: HTMLSpanElement | null = null;
+
+	/** 懒创建 Cytoscape 实例（首次切到星图页时调用）。 */
+	private ensureGraph(): void {
+		if (this.graphController || !this.graphCanvasHost) return;
+		const graphData = this.getGraphDataCached();
+
+		this.graphController = createKnowledgeGraph(this.graphCanvasHost, {
 			registerDomEvent: (el, type, callback) => {
-				this.registerDomEvent(el as HTMLElement, type as 'pointerdown', (event: Event) => callback(event));
+				this.registerDomEvent(el, type as 'pointerdown', (event: Event) => callback(event));
 			},
 			openPath: async (path) => {
+				if (!path) return;
 				const file = this.app.vault.getAbstractFileByPath(path);
 				if (file instanceof TFile) {
 					await this.app.workspace.getLeaf('tab').openFile(file);
@@ -726,8 +851,53 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 				}
 			},
 			setFeedback: (message) => this.setFeedback(message),
-			onRefresh: (refresh) => { this.graphRefreshCallback = refresh; },
+			onRefresh: () => {
+				/* 刷新由主流程 setData 驱动 */
+			},
+			onNodeCountChange: (c) => {
+				this.graphStatsUpdater?.(c);
+			},
+			onZoomChange: (percent) => {
+				if (this.graphZoomLabel) {
+					this.graphZoomLabel.setText(`${percent}%`);
+				}
+			},
 		});
+		this.graphController.setData(graphData);
+	}
+
+	/** 图数据按索引版本缓存：索引没变就不重算。 */
+	private getGraphDataCached(): import('../application/graphTypes').GraphData {
+		const state = this.lifecycle.getState();
+		const version = state.status === 'ready' ? state.count : -1;
+		if (this.graphDataCache && this.graphDataCache.version === version) {
+			return this.graphDataCache.data;
+		}
+		const data = this.lifecycle.getGraphData();
+		this.graphDataCache = { version, data };
+		return data;
+	}
+
+	/** 主页预览缩略图：独立轻量 Cytoscape 实例，交互关闭、无文字标签、
+	 * 纯静态展示（Obsidian 主页图谱预览同款形态）。 */
+	private graphPreviewController: import('./knowledgeGraph/cytoscapeView').KnowledgeGraphController | null = null;
+
+	private renderGraphPreview(host: HTMLElement): void {
+		const data = this.getGraphDataCached();
+		if (data.nodes.length === 0) return;
+		/* 缩略图不随每次刷新重建；render 开头已 dispose，这里直接建新的。 */
+		this.graphPreviewController?.dispose();
+		this.graphPreviewController = createKnowledgeGraph(host, {
+			registerDomEvent: (el, type, callback) => {
+				this.registerDomEvent(el, type as 'pointerdown', (event: Event) => callback(event));
+			},
+			openPath: async () => { /* 预览不响应点击 */ },
+			setFeedback: () => { /* 预览无反馈 */ },
+			onRefresh: () => { /* 预览不刷新 */ },
+			onNodeCountChange: () => { /* 预览不更新统计 */ },
+		}, { preview: true });
+		this.graphPreviewController.setData(data);
+		this.graphPreviewController.fit();
 	}
 
 
@@ -983,14 +1153,21 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 	private showPage(target: string): void {
 		Object.values(this.pageMap).forEach((page) => {
 			page.hidden = true;
+			page.removeClass('is-entering');
 		});
 		const page = this.pageMap[target];
 		if (page) {
 			page.hidden = false;
+			/* 轻过渡：让出主线程一帧后播放淡入（Apple 内容连续性原则） */
+			const viewWindow = this.containerEl.ownerDocument.defaultView;
+			viewWindow?.setTimeout(() => {
+				if (page.isConnected) page.addClass('is-entering');
+			}, 10);
 		}
-		/* 星图页：容器从 hidden 变为可见，需重新测量尺寸并重排布局 */
+		/* 星图页：懒创建图实例（首次切到才建），容器可见后测量尺寸并 fit */
 		if (target === 'agent-dashboard-graph') {
-			this.graphRefreshCallback?.();
+			this.ensureGraph();
+			this.graphController?.fit();
 		}
 	}
 

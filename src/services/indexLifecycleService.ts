@@ -1,5 +1,6 @@
 import type { RequestContext } from '../application/requestContext';
 import { createRequestContext } from '../application/requestContext.ts';
+import type { GraphData } from '../application/graphTypes.ts';
 import type { IndexPort } from '../ports/indexPort';
 import type { VaultReaderPort } from '../ports/vaultReaderPort';
 import { parseVaultDocument } from '../domain/vault-document.ts';
@@ -36,11 +37,11 @@ export class IndexLifecycleService {
 	getState(): IndexLifecycleState { return { ...this.state }; }
 
 	/** Returns graph data from the index for knowledge graph visualization. */
-	getGraphData(): { nodes: Array<{ id: string; title: string; type: string; degree: number }>; edges: Array<{ source: string; target: string }>; stats: { nodeCount: number; edgeCount: number; isolatedCount: number } } {
+	getGraphData(): GraphData {
 		if (this.index.getGraphData) {
 			return this.index.getGraphData();
 		}
-		return { nodes: [], edges: [], stats: { nodeCount: 0, edgeCount: 0, isolatedCount: 0 } };
+		return { nodes: [], edges: [], stats: { nodeCount: 0, edgeCount: 0, isolatedCount: 0, stubCount: 0 } };
 	}
 
 	async rebuild(context: RequestContext = createRequestContext('background-task')): Promise<void> {

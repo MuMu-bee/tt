@@ -45,6 +45,11 @@ export default class AgentDashboardPlugin extends Plugin {
 	settings!: AgentDashboardSettings;
 	private projectTracker!: ProjectTracker;
 	private taskCoordinator?: TaskCoordinator;
+
+	/** 公开访问器：设置页与弹窗用它校验新添加的项目（验证后主动拉取一次）。 */
+	get projectTrackerService(): ProjectTracker {
+		return this.projectTracker;
+	}
 	private autoReportInFlight = false;
 	private autoProjectCheckInterval: number | null = null;
 	private secretFile?: ObsidianSecretFile;

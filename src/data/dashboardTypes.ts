@@ -207,6 +207,8 @@ export interface ProjectGroup {
 export interface TrackedProject {
 	/** GitHub repository in owner/repo form. */
 	repo: string;
+	/** Optional user-facing display name; falls back to the repo full name when empty. */
+	name?: string;
 	/** Group id this project belongs to. */
 	groupId: string;
 	/** Whether automatic checking is enabled for this project. */
@@ -265,7 +267,7 @@ export const DEFAULT_PROJECT_GROUPS: ProjectGroup[] = [
 ];
 
 export const DEFAULT_TRACKED_PROJECTS: TrackedProject[] = [
-	{ repo: 'HKUDS/DeepTutor', groupId: 'p1', enabled: true, series: '' },
+	{ repo: 'HKUDS/DeepTutor', name: 'DeepTutor', groupId: 'p1', enabled: true, series: '' },
 ];
 
 export const DEFAULT_PROJECT_TRACKER_SETTINGS: ProjectTrackerSettings = {
@@ -318,6 +320,7 @@ function normalizeProjects(raw: unknown, groupIds: string[]): TrackedProject[] {
 		if (!isRecord(item) || !asString(item.repo)) return [];
 		return [{
 			repo: asString(item.repo),
+			name: asString(item.name),
 			groupId: asString(item.groupId, groupIds[0] ?? 'p1'),
 			enabled: typeof item.enabled === 'boolean' ? item.enabled : true,
 			series: asString(item.series),

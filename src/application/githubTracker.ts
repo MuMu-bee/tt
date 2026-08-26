@@ -35,6 +35,54 @@ export function parseRepoFullName(value: string): RepoRef {
 	return { owner, repo };
 }
 
+/**
+ * Lenient repo input parser for the "add project" form. Accepts:
+ * - a bare `owner/repo` (the historical format)
+ * - a full GitHub URL: https://github.com/owner/repo (with or without scheme,
+ *   `www.`, trailing slash, `.git` suffix, query/hash, or deep paths like
+ *   `/tree/main` / `/issues/5`)
+ *
+ * Normalizes the repo part lowercased (GitHub names are case-insensitive) and
+ * strips a `.git` suffix so a URL pasted from the address bar never 404s
+ * silently. Throws a beginner-friendly message when nothing can be parsed.
+ */
+export function parseRepoInput(value: string): RepoRef {
+	const trimmed = value.trim();
+	if (!trimmed) {
+		throw new Error('请填写 GitHub 仓库地址，如 https://github.com/所有者/仓库名');
+	}
+	// Strip scheme, host, and any path after the repo name.
+	let rest = trimmed;
+	rest = rest.replace(/^https?:\/\//iu, '');
+	rest = rest.replace(/^www\./iu, '');
+	if (rest.startsWith('github.com/')) rest = rest.slice('github.com/'.length);
+	// Support scp-style SSH clone URLs: git@github.com:owner/repo.git
+	rest = rest.replace(/^git@github\.com:/iu, '');
+	// Drop query/hash.
+	rest = rest.split(/[?#]/u)[0] ?? rest;
+	// Strip trailing slash.
+	rest = rest.replace(/\/+$/u, '');
+	// Drop deep path after the second segment (e.g. /tree/main).
+	const segments = rest.split('/');
+	let owner = segments[0] ?? '';
+	let repo = segments[1] ?? '';
+	if (!repo) {
+		throw new Error('请填写 GitHub 仓库地址，如 https://github.com/所有者/仓库名');
+	}
+	// Drop .git suffix (from "git clone" style inputs).
+	repo = repo.replace(/\.git$/iu, '');
+	// Normalize to lowercase (GitHub names are case-insensitive) so the stored
+	// key is canonical and dedupe via sameRepo stays consistent.
+	owner = owner.toLowerCase();
+	repo = repo.toLowerCase();
+	return parseRepoFullName(`${owner}/${repo}`);
+}
+
+/** Case-insensitive comparison for GitHub repo identity. */
+export function sameRepo(a: string, b: string): boolean {
+	return a.toLocaleLowerCase() === b.toLocaleLowerCase();
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null;
 }

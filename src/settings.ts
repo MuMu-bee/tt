@@ -1,11 +1,11 @@
-import { Notice, PluginSettingTab, Setting, TextComponent } from 'obsidian';
+import { Notice, PluginSettingTab, Setting, TextAreaComponent } from 'obsidian';
 import type { App } from 'obsidian';
 import type AgentDashboardPlugin from './main';
 import type { AgentConfig, ProjectDotColor, ProjectGroup, ProjectTrackerSettings, TrackedProject } from './data/dashboardTypes';
 import { DEFAULT_AGENT_CONFIG, DEFAULT_PROJECT_TRACKER_SETTINGS, normalizeProjectTrackerSettings } from './data/dashboardTypes';
 import { OpenAiModel } from './adapters/openAiModel';
 import { createRequestContext } from './application/requestContext';
-import { parseRepoFullName } from './application/githubTracker';
+import { addTrackedProjects } from './ui/addTrackedProjects';
 
 import type { FeatureFlags } from './application/featureFlags';
 import { DEFAULT_FEATURE_FLAGS } from './application/featureFlags';
@@ -249,36 +249,30 @@ export class AgentDashboardSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('关注的项目')
-			.setDesc('格式为 所有者/仓库名，如 HKUDS/DeepTutor。可设优先级、系列、启停与独立 Token。')
+			.setDesc('支持 GitHub 地址或 所有者/仓库名（如 HKUDS/DeepTutor）。可设优先级、系列、启停与独立 Token。')
 			.setHeading();
 		this.renderProjectList(containerEl);
 
-		let repoInput: TextComponent | null = null;
+		let repoInput: TextAreaComponent | null = null;
+		const submitRepo = (): void => {
+			void addTrackedProjects(this.plugin, repoInput?.getValue() ?? '', () => this.display()).then(() => {
+				if (repoInput) repoInput.setValue('');
+			});
+		};
 		new Setting(containerEl)
-			.addText((text) => {
+			.addTextArea((text) => {
 				repoInput = text;
-				text.setPlaceholder('所有者/仓库名');
+				text.inputEl.rows = 2;
+				text.inputEl.classList.add('agent-dashboard-add-input');
+				text.setPlaceholder('GitHub 地址或 所有者/仓库名，每行一个，可批量添加\n支持「名称 | 地址」格式');
+				text.inputEl.addEventListener('keydown', (event) => {
+					if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+						event.preventDefault();
+						submitRepo();
+					}
+				});
 			})
-			.addButton((button) =>
-				button
-					.setButtonText('添加')
-					.onClick(async () => {
-						const value = repoInput?.getValue().trim() ?? '';
-						if (!value) return;
-						try {
-							parseRepoFullName(value);
-						} catch (error) {
-							new Notice(error instanceof Error ? error.message : '仓库格式不正确');
-							return;
-						}
-						const projects = this.plugin.settings.projectTracker.projects;
-						if (!projects.some((project) => project.repo === value)) {
-							projects.push({ repo: value, groupId: this.firstGroupId(), enabled: true, series: '', token: '', useGlobalToken: true });
-							await this.plugin.saveSettings();
-						}
-						this.display();
-					}),
-			);
+			.addButton((button) => button.setButtonText('添加').onClick(submitRepo));
 
 		// ===== 知识库搜索 =====
 		new Setting(containerEl)
