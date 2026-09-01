@@ -242,14 +242,14 @@ function renderProposalItem(host: WorkbenchPageHost, parent: HTMLElement, propos
 	}
 
 	const preview = item.createDiv({ cls: 'agent-dashboard-proposal-preview' });
-	preview.hidden = true;
-	renderPreviewBlock(preview, '修改前', proposal.before);
-	renderPreviewBlock(preview, '修改后', proposal.after);
-	renderPreviewBlock(preview, '差异', proposal.diff);
+	const previewBody = preview.createDiv({ cls: 'agent-dashboard-proposal-preview__body' });
+	renderPreviewBlock(previewBody, '修改前', proposal.before);
+	renderPreviewBlock(previewBody, '修改后', proposal.after);
+	renderPreviewBlock(previewBody, '差异', proposal.diff);
 
 	host.registerDomEvent(toggle, 'click', () => {
-		const expanded = preview.hidden;
-		preview.hidden = !expanded;
+		const expanded = !preview.classList.contains('is-expanded');
+		preview.classList.toggle('is-expanded', expanded);
 		toggle.setAttr('aria-expanded', String(expanded));
 		toggle.classList.toggle('is-expanded', expanded);
 	});
@@ -381,3 +381,4 @@ function setWorkbenchError(host: WorkbenchPageHost, message: string): void {
 	}
 	errorEl.hidden = !message;
 }
+

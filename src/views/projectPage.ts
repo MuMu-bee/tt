@@ -11,6 +11,7 @@ import type { ProjectReportService } from '../services/projectReportService';
 import type { WorkbenchWriteService } from '../services/workbenchWriteService';
 import { showActionError } from '../services/agentActionService';
 import { buildMergedWeeklySummary, previousVersionTag, recentStarPoints, type ReleaseNote } from '../application/githubTracker';
+import { releaseFingerprint } from '../utils/releaseFingerprint';
 
 export type ProjectBoardTab = 'all' | 'updates' | 'stale' | 'paused';
 
@@ -48,12 +49,33 @@ export interface ProjectPageHost {
 const boardResultsCache = new WeakMap<ProjectTracker, ProjectCheckResult[]>();
 const boardLoadGeneration = new WeakMap<ProjectTracker, number>();
 
-let summaryQueueTail: Promise<void> = Promise.resolve();
+/** 各项目 NEW 折叠块的展开状态(跨重渲染保留),键为 repo。 */
+const expandedRepos = new Map<string, boolean>();
 
+/** 版本摘要单飞去重:键 = repo + 指纹,同一时刻只发一次模型调用。 */
+const releaseNotesInflight = new Map<string, Promise<{ notes: ReleaseNote[]; error?: string }>>();
+
+const SUMMARY_MAX_CONCURRENCY = 2;
+let summaryActive = 0;
+const summaryPending: Array<() => Promise<void>> = [];
+
+function pumpSummaryQueue(): void {
+	while (summaryActive < SUMMARY_MAX_CONCURRENCY && summaryPending.length > 0) {
+		const task = summaryPending.shift()!;
+		summaryActive += 1;
+		void task().finally(() => {
+			summaryActive -= 1;
+			pumpSummaryQueue();
+		});
+	}
+}
+
+/** 受限并发摘要队列(上限 2):vs 摘要与版本摘要共用,避免逐卡串行等 LLM。 */
 function enqueueSummary(task: () => Promise<void>): Promise<void> {
-	const run = summaryQueueTail.then(task, task);
-	summaryQueueTail = run.catch(() => undefined);
-	return run;
+	return new Promise<void>((resolve, reject) => {
+		summaryPending.push(() => task().then(resolve, reject));
+		pumpSummaryQueue();
+	});
 }
 
 export function renderProjectTracker(host: ProjectPageHost, parent: HTMLElement): void {
@@ -181,18 +203,25 @@ function updateSeriesOptions(host: ProjectPageHost, select: HTMLSelectElement): 
 	seriesList.forEach((series) => select.createEl('option', { attr: { value: series }, text: series }));
 }
 
+/** 加载看板:缓存先行(有旧看板保留并后台刷新),无缓存才显示占位;失败保留旧看板并提供重试。 */
 async function loadBoard(host: ProjectPageHost, groupsEl: HTMLElement, force: boolean): Promise<void> {
 	const generation = (boardLoadGeneration.get(host.projectTracker) ?? 0) + 1;
 	boardLoadGeneration.set(host.projectTracker, generation);
 	if (host.isClosed()) return;
 	if (host.projectTrackerBusy) {
-		groupsEl.empty();
-		groupsEl.createDiv({ cls: 'agent-dashboard-empty-state', text: '正在刷新，请稍候…' });
+		/* 已有内容保留;仅无内容时给出后台检查提示 */
+		if (!boardResultsCache.has(host.projectTracker)) {
+			groupsEl.empty();
+			groupsEl.createDiv({ cls: 'agent-dashboard-empty-state', text: '正在检查项目动态…' });
+		}
 		return;
 	}
 	host.projectTrackerBusy = true;
-	groupsEl.empty();
-	groupsEl.createDiv({ cls: 'agent-dashboard-empty-state', text: '正在检查项目动态…' });
+	/* 缓存先行:无旧看板时先显示轻量加载占位,不整页吞掉已有内容 */
+	if (!boardResultsCache.has(host.projectTracker)) {
+		groupsEl.empty();
+		groupsEl.createDiv({ cls: 'agent-dashboard-empty-state', text: '正在检查项目动态…' });
+	}
 	try {
 		const results = await host.projectTracker.checkAll(force);
 		if (host.isClosed() || generation !== boardLoadGeneration.get(host.projectTracker)) return;
@@ -205,15 +234,37 @@ async function loadBoard(host: ProjectPageHost, groupsEl: HTMLElement, force: bo
 		renderBoard(host, groupsEl, results);
 	} catch (error) {
 		if (!host.isClosed() && generation === boardLoadGeneration.get(host.projectTracker)) {
-			groupsEl.empty();
-			groupsEl.createDiv({ cls: 'agent-dashboard-empty-state', text: '加载项目动态失败，请稍后重试。' });
-			host.setFeedback('项目追踪刷新失败：' + (error instanceof Error ? error.message : '未知错误'));
+			const cached = boardResultsCache.get(host.projectTracker);
+			if (cached) {
+				/* 保留旧看板,顶部加可重试错误条 */
+				renderBoard(host, groupsEl, cached);
+				addBoardErrorBar(host, groupsEl, error);
+			} else {
+				renderBoardError(host, groupsEl, error);
+			}
 		}
 	} finally {
 		if (generation === boardLoadGeneration.get(host.projectTracker)) {
 			host.projectTrackerBusy = false;
 		}
 	}
+}
+
+function addBoardErrorBar(host: ProjectPageHost, groupsEl: HTMLElement, error: unknown): void {
+	const bar = groupsEl.createDiv({ cls: 'agent-dashboard-project-board-error' });
+	bar.createSpan({ text: '后台更新失败：' + (error instanceof Error ? error.message : '未知错误') });
+	const retry = bar.createEl('button', { cls: 'agent-dashboard-subtle-button', attr: { type: 'button' } });
+	retry.createSpan({ text: '重试' });
+	host.registerDomEvent(retry, 'click', () => { void loadBoard(host, groupsEl, true); });
+}
+
+function renderBoardError(host: ProjectPageHost, groupsEl: HTMLElement, error: unknown): void {
+	groupsEl.empty();
+	const box = groupsEl.createDiv({ cls: 'agent-dashboard-project-board-error' });
+	box.createSpan({ text: '项目动态加载失败：' + (error instanceof Error ? error.message : '未知错误') });
+	const retry = box.createEl('button', { cls: 'agent-dashboard-subtle-button', attr: { type: 'button' } });
+	retry.createSpan({ text: '重试' });
+	host.registerDomEvent(retry, 'click', () => { void loadBoard(host, groupsEl, true); });
 }
 
 function renderBoardFromCache(host: ProjectPageHost, groupsEl: HTMLElement): void {
@@ -316,66 +367,123 @@ function renderNewBlock(host: ProjectPageHost, card: HTMLElement, result: Projec
 	const { snapshot, increments } = result;
 	if (snapshot.releases.length === 0 && snapshot.commits.length === 0 && snapshot.issues.length === 0) return;
 	const merged = host.boardState.mergeWeekly;
+	const repo = result.project.repo;
+	const expanded = merged || expandedRepos.get(repo) === true;
 	const block = card.createDiv({ cls: 'agent-dashboard-project-new' + (merged ? ' is-merged' : '') });
-	const header = block.createEl('button', { cls: 'agent-dashboard-project-new__header', attr: { type: 'button' } });
+	const header = block.createEl('button', { cls: 'agent-dashboard-project-new__header', attr: { type: 'button', 'aria-expanded': String(expanded) } });
 	header.createSpan({ cls: 'agent-dashboard-project-new__chip', text: 'NEW' });
 	const label = header.createSpan({ cls: 'agent-dashboard-project-new__label' });
 	const count = header.createSpan({ cls: 'agent-dashboard-project-new__count' });
 	const arrow = header.createSpan({ cls: 'agent-dashboard-project-new__arrow' });
 	const body = block.createDiv({ cls: 'agent-dashboard-project-new__body' });
+	const bodyInner = body.createDiv({ cls: 'agent-dashboard-project-new__body-inner' });
 
 	label.createSpan({ text: merged ? '本周合并' : (increments.some((item) => item.kind === 'commit') ? '近期重要更新' : '近期版本更新') });
 	count.createSpan({ text: merged ? '（' + String(increments.length) + ' 项）' : '（' + String(projectVersionCount(snapshot)) + ' 个版本）' });
-	body.hidden = !merged;
-	const placeholder = body.createDiv({ cls: 'agent-dashboard-project-new__loading', text: '正在生成中文更新摘要…' });
-	setIcon(arrow, merged ? 'chevron-down' : 'chevron-right');
+	body.classList.toggle('is-expanded', expanded);
+	if (merged) {
+		/* merged 模式是确定性本地摘要,零 LLM */
+		bodyInner.createDiv({ cls: 'agent-dashboard-project-new__merged', text: buildMergedWeeklySummary(result.increments) });
+		setIcon(arrow, 'chevron-down');
+	} else {
+		/* 非 merged:先渲染本地版本行(零成本);折叠时不调 LLM,首次展开才生成 */
+		renderLocalVersionLines(bodyInner, snapshot);
+		setIcon(arrow, expanded ? 'chevron-down' : 'chevron-right');
+		if (expanded) void loadReleaseNotes(host, result, bodyInner);
+	}
 
 	host.registerDomEvent(header, 'click', () => {
-		body.hidden = !body.hidden;
-		setIcon(arrow, body.hidden ? 'chevron-right' : 'chevron-down');
+		const next = !body.classList.contains('is-expanded');
+		body.classList.toggle('is-expanded', next);
+		expandedRepos.set(repo, next);
+		setIcon(arrow, next ? 'chevron-down' : 'chevron-right');
+		header.setAttr('aria-expanded', String(next));
+		if (next && !merged) void loadReleaseNotes(host, result, bodyInner);
 	});
+}
 
-	void loadReleaseNotes(host, result, body, placeholder, merged);
+/** 本地版本行:零成本先渲染(版本 tag/日期 + 发布说明首 120 字,无发布则取最近提交)。 */
+function renderLocalVersionLines(bodyInner: HTMLElement, snapshot: RepoSnapshot): void {
+	const releases = snapshot.releases.slice(0, 3);
+	const rows = releases.length > 0
+		? releases.map((release) => ({ tag: release.tag, date: release.publishedAt, text: release.body?.replace(/\s+/gu, ' ').trim().slice(0, 120) || '（无发布说明）' }))
+		: snapshot.commits.slice(0, 5).map((commit) => ({ tag: '最近', date: commit.date, text: commit.message.trim().slice(0, 120) }));
+	rows.forEach((row) => {
+		const version = bodyInner.createDiv({ cls: 'agent-dashboard-project-new__version' });
+		const title = version.createDiv({ cls: 'agent-dashboard-project-new__version-title' });
+		title.createSpan({ cls: 'agent-dashboard-project-new__version-tag', text: row.tag });
+		if (row.date) title.createSpan({ cls: 'agent-dashboard-project-new__version-date', text: shortDate(row.date) });
+		version.createDiv({ cls: 'agent-dashboard-project-new__version-summary', text: row.text });
+	});
 }
 
 function projectVersionCount(snapshot: RepoSnapshot): number {
 	return snapshot.releases.length > 0 ? snapshot.releases.slice(0, 3).length : 1;
 }
 
-async function loadReleaseNotes(
-	host: ProjectPageHost,
-	result: ProjectCheckResult,
-	body: HTMLElement,
-	placeholder: HTMLElement | null,
-	merged: boolean,
-): Promise<void> {
-	await enqueueSummary(async () => {
-		if (merged) {
-			placeholder?.empty();
-			body.empty();
-			body.createDiv({ cls: 'agent-dashboard-project-new__merged', text: buildMergedWeeklySummary(result.increments) });
+/** 版本摘要:缓存命中 → 秒出;未命中 → 单飞 + 受限并发池生成;失败保留可重试。 */
+async function loadReleaseNotes(host: ProjectPageHost, result: ProjectCheckResult, bodyInner: HTMLElement): Promise<void> {
+	const snapshot = result.snapshot;
+	const repo = result.project.repo;
+	const fingerprint = releaseFingerprint(snapshot);
+	const cacheKey = repo + '\u0000' + fingerprint;
+	try {
+		const cached = await host.projectTracker.readReleaseNotes(repo);
+		if (!host.isClosed() && cached && cached.fingerprint === fingerprint && cached.notes.length > 0) {
+			renderReleaseNotes(bodyInner, cached.notes);
 			return;
 		}
-		let notes: ReleaseNote[];
-		try {
-			const generated = await host.projectReport.generateReleaseNotes(result.snapshot, createRequestContext('background-task'));
-			notes = generated.notes;
-		} catch {
-			notes = [];
-		}
+	} catch { /* 缓存读失败不阻塞生成 */ }
+	let inflight = releaseNotesInflight.get(cacheKey);
+	if (!inflight) {
+		inflight = (async () => {
+			const generated = await host.projectReport.generateReleaseNotes(snapshot, createRequestContext('background-task'));
+			if (!generated.error && generated.notes.length > 0) {
+				await host.projectTracker.writeReleaseNotes(repo, fingerprint, generated.notes);
+			}
+			return generated;
+		})();
+		releaseNotesInflight.set(cacheKey, inflight);
+		void inflight.finally(() => { releaseNotesInflight.delete(cacheKey); }).catch(() => undefined);
+	}
+	const loading = bodyInner.createDiv({ cls: 'agent-dashboard-project-new__loading', text: '正在生成中文更新摘要…' });
+	try {
+		const generated = await inflight;
 		if (host.isClosed()) return;
-		body.empty();
-		if (notes.length === 0) {
-			body.createDiv({ cls: 'agent-dashboard-project-new__merged', text: '暂无各版本的中文更新摘要（请检查模型配置）。' });
+		if (generated.error || generated.notes.length === 0) {
+			renderReleaseNotesFailure(host, bodyInner, result);
 			return;
 		}
-		notes.forEach((note) => {
-			const row = body.createDiv({ cls: 'agent-dashboard-project-new__version' });
-			row.createDiv({ cls: 'agent-dashboard-project-new__version-title' }).createSpan({ cls: 'agent-dashboard-project-new__version-tag', text: note.tag || '最近' });
-			if (note.date) row.createDiv({ cls: 'agent-dashboard-project-new__version-title' }).createSpan({ cls: 'agent-dashboard-project-new__version-date', text: shortDate(note.date) });
-			row.createDiv({ cls: 'agent-dashboard-project-new__version-summary', text: note.summary });
-		});
+		renderReleaseNotes(bodyInner, generated.notes);
+	} catch {
+		if (!host.isClosed()) renderReleaseNotesFailure(host, bodyInner, result);
+	} finally {
+		loading.remove();
+	}
+}
+
+function renderReleaseNotes(bodyInner: HTMLElement, notes: ReleaseNote[]): void {
+	bodyInner.empty();
+	if (notes.length === 0) {
+		bodyInner.createDiv({ cls: 'agent-dashboard-project-new__merged', text: '暂无各版本的中文更新摘要。' });
+		return;
+	}
+	notes.forEach((note) => {
+		const row = bodyInner.createDiv({ cls: 'agent-dashboard-project-new__version' });
+		const title = row.createDiv({ cls: 'agent-dashboard-project-new__version-title' });
+		title.createSpan({ cls: 'agent-dashboard-project-new__version-tag', text: note.tag || '最近' });
+		if (note.date) title.createSpan({ cls: 'agent-dashboard-project-new__version-date', text: shortDate(note.date) });
+		row.createDiv({ cls: 'agent-dashboard-project-new__version-summary', text: note.summary });
 	});
+}
+
+function renderReleaseNotesFailure(host: ProjectPageHost, bodyInner: HTMLElement, result: ProjectCheckResult): void {
+	bodyInner.empty();
+	const row = bodyInner.createDiv({ cls: 'agent-dashboard-project-new__version' });
+	row.createDiv({ cls: 'agent-dashboard-project-new__version-summary', text: '摘要生成失败（请检查模型配置）。' });
+	const retry = row.createEl('button', { cls: 'agent-dashboard-subtle-button', attr: { type: 'button' } });
+	retry.createSpan({ text: '重试' });
+	host.registerDomEvent(retry, 'click', () => { void loadReleaseNotes(host, result, bodyInner); });
 }
 
 function parseGroupName(name: string, order: number): { index: string; name: string; sub: string } {
@@ -537,3 +645,7 @@ function shortDate(value: string): string {
 function cleanVsSummary(text: string): string {
 	return text.replace(/^vs\s+[^\s·]+\s*·\s*/u, '').trim();
 }
+
+
+
+

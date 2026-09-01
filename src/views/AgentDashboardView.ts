@@ -27,6 +27,10 @@ import { renderGraphCanvas } from './graphCanvas';
 import { renderChatPage } from './chatPage';
 import { renderProjectTracker, generateProjectReport, type ProjectPageHost, type ProjectBoardState, DEFAULT_PROJECT_BOARD_STATE } from './projectPage';
 import { renderWorkbench, type WorkbenchPageHost } from './workbenchPage';
+import { renderWikiPage } from './wikiPage';
+import { renderMaterialsPage } from './materialsPage';
+import { renderContentPage } from './contentPage';
+import type { ContentDraftService } from '../services/contentDraftService';
 import type { AuditRecord, Proposal, SearchResult } from '../application/contracts';
 import type { PersistenceRuntimeStatus } from '../application/persistenceContracts';
 import { IndexLifecycleService } from '../services/indexLifecycleService';
@@ -67,9 +71,12 @@ export interface AuditQueryPort {
 const NAV_ITEMS = [
 	{ label: '总览', icon: 'layout-dashboard' as const, target: 'agent-dashboard-overview' },
 	{ label: '知识库', icon: 'library' as const, target: 'agent-dashboard-knowledge' },
+	{ label: 'Wiki 层', icon: 'layers' as const, target: 'agent-dashboard-wiki' },
+	{ label: '素材层', icon: 'folder' as const, target: 'agent-dashboard-materials' },
 	{ label: '知识星图', icon: 'sparkles' as const, target: 'agent-dashboard-graph' },
 	{ label: '任务与计划', icon: 'list-checks' as const, target: 'agent-dashboard-workbench' },
 	{ label: '研究', icon: 'search-check' as const, target: 'agent-dashboard-research' },
+	{ label: '内容中心', icon: 'clipboard-list' as const, target: 'agent-dashboard-content' },
 	{ label: '项目追踪', icon: 'github' as const, target: 'agent-dashboard-agents' },
 	{ label: '每日热点', icon: 'flame' as const, target: 'agent-dashboard-hot' },
 	{ label: '对话', icon: 'message-square' as const, target: 'agent-dashboard-chat' },
@@ -90,7 +97,8 @@ export class AgentDashboardView extends ItemView {
 	private refreshPromise: Promise<boolean> | null = null;
 	private refreshTimer: number | null = null;
 	private lifecycleToken = 0;
-	private isClosed = true;
+		private isClosed = true;
+		private pageEntranceTimer: number | null = null;
 	private runningAction: string | null = null;
 	private searchQuery = '';
 	private taskListEl: HTMLElement | null = null;
@@ -130,6 +138,7 @@ private liveLabelEl: HTMLSpanElement | null = null;
 		private readonly patrolService: PatrolService;
 		private readonly chatService?: ChatService;
 		private readonly workbenchWrite: WorkbenchWriteService;
+		private readonly contentDraft: ContentDraftService;
 		private readonly openProjectSettings: () => void;
 
 	private workbenchStatusEl: HTMLElement | null = null;
@@ -147,6 +156,7 @@ private liveLabelEl: HTMLSpanElement | null = null;
 	/** 项目追踪：AI 中文摘要现在持久化到 CacheStore（按仓库名）。 */
 	/** 知识星图 canvas 的刷新回调：切换到星图页时重新布局（页面隐藏时初始化会得到 0 尺寸）。 */
 	private graphRefreshCallback: (() => void) | null = null;
+		private graphRelayoutCallback: (() => void) | null = null;
 
 constructor(
 			leaf: WorkspaceLeaf,
@@ -168,6 +178,7 @@ constructor(
 			patrolService: PatrolService,
 			chatService: ChatService | undefined,
 			workbenchWrite: WorkbenchWriteService,
+			contentDraft: ContentDraftService,
 			openProjectSettings: () => void,
 		) {
 			super(leaf);
@@ -189,6 +200,7 @@ constructor(
 			this.patrolService = patrolService;
 			this.chatService = chatService;
 			this.workbenchWrite = workbenchWrite;
+			this.contentDraft = contentDraft;
 			this.openProjectSettings = openProjectSettings;
 		}
 
@@ -215,8 +227,13 @@ constructor(
 		this.isClosed = true;
 		this.lifecycleToken += 1;
 		this.graphRefreshCallback = null;
+		this.graphRelayoutCallback = null;
 		this.clearRefreshTimer();
 		this.refreshPromise = null;
+		if (this.pageEntranceTimer !== null && this.containerEl.ownerDocument.defaultView) {
+			this.containerEl.ownerDocument.defaultView.clearTimeout(this.pageEntranceTimer);
+			this.pageEntranceTimer = null;
+		}
 		this.contentEl.empty();
 		this.data = null;
 		this.liveLabelEl = null;
@@ -343,6 +360,16 @@ this.renderWelcome(overviewPage, data);
 		this.pageMap['agent-dashboard-knowledge'] = knowledgePage;
 		this.renderKnowledgeSearch(knowledgePage);
 
+		/* ===== Wiki 层页 ===== */
+		const wikiPage = content.createDiv({ cls: 'agent-dashboard-page' });
+		this.pageMap['agent-dashboard-wiki'] = wikiPage;
+		this.renderWikiLayer(wikiPage);
+
+		/* ===== 素材层页 ===== */
+		const materialsPage = content.createDiv({ cls: 'agent-dashboard-page' });
+		this.pageMap['agent-dashboard-materials'] = materialsPage;
+		this.renderMaterialsLayer(materialsPage);
+
 		/* ===== 任务与计划页 ===== */
 		const workbenchPage = content.createDiv({ cls: 'agent-dashboard-page' });
 		this.pageMap['agent-dashboard-workbench'] = workbenchPage;
@@ -358,6 +385,11 @@ this.renderWelcome(overviewPage, data);
 			const researchPage = content.createDiv({ cls: 'agent-dashboard-page' });
 			this.pageMap['agent-dashboard-research'] = researchPage;
 			this.renderResearchPage(researchPage);
+
+			/* ===== 内容中心页 ===== */
+			const contentPage = content.createDiv({ cls: 'agent-dashboard-page' });
+			this.pageMap['agent-dashboard-content'] = contentPage;
+			this.renderContentCenter(contentPage);
 
 			/* ===== 知识星图页 ===== */
 			const graphPage = content.createDiv({ cls: 'agent-dashboard-page' });
@@ -564,11 +596,16 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 			recentList.createDiv({ cls: 'agent-dashboard-empty-state', text: '暂无笔记。' });
 		} else {
 			recentFiles.forEach((file) => {
-				const row = recentList.createDiv({ cls: 'agent-dashboard-recent-item' });
+				/* P0-5: 最近项是真实笔记——改为按钮并接上「点击打开笔记」 */
+				const row = recentList.createEl('button', {
+					cls: 'agent-dashboard-recent-item',
+					attr: { type: 'button', 'aria-label': `打开笔记 ${file.basename}` },
+				});
 				row.createSpan({ cls: 'agent-dashboard-status-dot agent-dashboard-recent-dot', attr: { 'aria-hidden': 'true' } });
 				row.createSpan({ cls: 'agent-dashboard-recent-item__title', text: file.basename });
 				row.createSpan({ cls: 'agent-dashboard-recent-item__meta', text: file.parent?.path ?? '/' });
 				row.createSpan({ cls: 'agent-dashboard-recent-item__meta', text: this.formatDate(new Date(file.stat.mtime)) });
+				this.registerDomEvent(row, 'click', () => { void this.openNote(file.path); });
 			});
 		}
 
@@ -669,6 +706,10 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 		headerText.createEl('p', { text: '基于笔记间真实 [[双向链接]] 的力导向图：拖拽移动节点，点击节点打开笔记，搜索框可定位节点。', attr: { style: 'font-size:13px;color:var(--text-muted);margin-top:4px;' } });
 		header.createSpan({ text: `LIVE VAULT · ${new Date().toISOString().slice(0, 10)}`, cls: 'agent-dashboard-graph-header__meta', attr: { style: 'font-size:12px;color:var(--text-muted);font-family:var(--font-monospace);' } });
 
+			const relayoutBtn = header.createEl('button', { cls: 'agent-dashboard-subtle-button', attr: { type: 'button', 'aria-label': '重新布局星图' } });
+			relayoutBtn.createSpan({ text: '重排' });
+			this.registerDomEvent(relayoutBtn, 'click', () => { this.graphRelayoutCallback?.(); });
+
 		const container = shell.createDiv({ cls: 'agent-dashboard-graph-container' });
 
 		/* 搜索框 */
@@ -677,7 +718,8 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 		const searchInput = search.createEl('input', { attr: { type: 'search', placeholder: `搜索 ${nodeCount} 个知识页…`, 'aria-label': '搜索图谱节点' } });
 		search.createEl('kbd', { text: '/' });
 
-		const canvas = container.createEl('canvas');
+		/* P2-7: canvas 键盘可达(Enter 打开当前定位节点) */
+		const canvas = container.createEl('canvas', { attr: { tabindex: '0', 'aria-label': '知识星图，回车打开当前节点笔记' } });
 		canvas.id = 'agent-dashboard-graph-canvas';
 
 		const emptyHint = container.createDiv({ cls: 'agent-dashboard-graph-empty', text: '暂无图谱数据：创建带 [[双向链接]] 的笔记后，这里会展示笔记间的关联网络。' });
@@ -726,6 +768,7 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 			},
 			setFeedback: (message) => this.setFeedback(message),
 			onRefresh: (refresh) => { this.graphRefreshCallback = refresh; },
+				onRelayout: (relayout) => { this.graphRelayoutCallback = relayout; },
 		});
 	}
 
@@ -855,7 +898,7 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 			return;
 		}
 		items.forEach((item) => {
-			const card = grid.createDiv({ cls: 'agent-dashboard-hot-card' });
+			const card = grid.createDiv({ cls: 'agent-dashboard-hot-card', attr: { role: 'button', tabindex: '0', 'aria-expanded': 'false', 'aria-label': `热点 ${item.rank}：${item.title}` } });
 			const rankClass = item.rank <= 3 ? ` agent-dashboard-hot-rank top${item.rank}` : ' agent-dashboard-hot-rank';
 			card.createSpan({ cls: rankClass, text: String(item.rank) });
 			const content = card.createDiv({ cls: 'agent-dashboard-hot-content' });
@@ -865,11 +908,22 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 			meta.createSpan({ cls: 'agent-dashboard-hot-category', text: item.category });
 			meta.createSpan({ cls: 'agent-dashboard-hot-source', text: item.source });
 			meta.createSpan({ text: `${item.heat} 热度` });
-			const detail = content.createDiv({ text: item.detail, attr: { style: 'display:none;margin-top:10px;padding-top:10px;border-top:1px solid var(--background-modifier-border);font-size:12px;color:var(--text-muted);line-height:1.6;' } });
-			this.registerDomEvent(card, 'click', () => {
-				const hidden = detail.style.display === 'none';
-				detail.style.display = hidden ? 'block' : 'none';
-				card.style.borderColor = hidden ? 'var(--interactive-accent)' : 'var(--background-modifier-border)';
+			/* P1-5/P2-1: 详情折叠改为 grid-rows 0fr→1fr 过渡(class 驱动),卡片补键盘语义 */
+			const detailWrap = content.createDiv({ cls: 'agent-dashboard-hot-detail' });
+			detailWrap.createDiv({ cls: 'agent-dashboard-hot-detail__inner', text: item.detail });
+			const toggleDetail = (): void => {
+				const expanded = card.getAttribute('aria-expanded') === 'true';
+				card.setAttr('aria-expanded', String(!expanded));
+				card.toggleClass('is-expanded', !expanded);
+				detailWrap.toggleClass('is-open', !expanded);
+			};
+			this.registerDomEvent(card, 'click', toggleDetail);
+			this.registerDomEvent(card, 'keydown', (event: Event) => {
+				const ke = event as KeyboardEvent;
+				if (ke.key === 'Enter' || ke.key === ' ') {
+					ke.preventDefault();
+					toggleDetail();
+				}
 			});
 		});
 	}
@@ -977,19 +1031,31 @@ graphHeading.createEl('h2', { text: '知识星图预览' });
 		this.chatMessagesEl = chatState.chatMessagesEl;
 	}
 
-	private showPage(target: string): void {
-		Object.values(this.pageMap).forEach((page) => {
-			page.hidden = true;
-		});
-		const page = this.pageMap[target];
-		if (page) {
-			page.hidden = false;
+		private showPage(target: string, animate = true): void {
+			Object.values(this.pageMap).forEach((page) => {
+				page.hidden = true;
+				page.removeClass('is-entering');
+			});
+			const page = this.pageMap[target];
+			if (page) {
+				page.hidden = false;
+				if (animate) {
+					/* P0-3: 轻过渡——让出主线程一帧后补入场类;快速切换先清旧 timer */
+					const viewWindow = this.containerEl.ownerDocument.defaultView;
+					if (viewWindow) {
+						if (this.pageEntranceTimer !== null) viewWindow.clearTimeout(this.pageEntranceTimer);
+						this.pageEntranceTimer = viewWindow.setTimeout(() => {
+							this.pageEntranceTimer = null;
+							if (page.isConnected) page.addClass('is-entering');
+						}, 10);
+					}
+				}
+			}
+			/* 星图页：容器从 hidden 变为可见，需重新测量尺寸并重排布局 */
+			if (target === 'agent-dashboard-graph') {
+				this.graphRefreshCallback?.();
+			}
 		}
-		/* 星图页：容器从 hidden 变为可见，需重新测量尺寸并重排布局 */
-		if (target === 'agent-dashboard-graph') {
-			this.graphRefreshCallback?.();
-		}
-	}
 
 	private renderSidebar(parent: HTMLElement, data: DashboardData): void {
 		const sidebar = parent.createEl('aside', {
@@ -1090,7 +1156,7 @@ this.registerDomEvent(button, 'click', () => {
 			this.searchQuery = query;
 			this.knowledgeQuery = query;
 			this.activePage = 'agent-dashboard-knowledge';
-			this.showPage('agent-dashboard-knowledge');
+			this.showPage('agent-dashboard-knowledge', false); /* P0-3: 键盘回车跳页不播入场动画 */
 			this.activeViewLabelEl?.setText('知识库');
 			if (query) {
 				void this.loadKnowledgeResults();
@@ -1445,6 +1511,44 @@ this.registerDomEvent(button, 'click', () => {
 		};
 	}
 
+	private renderWikiLayer(parent: HTMLElement): void {
+		renderWikiPage({
+			app: this.app,
+			isClosed: () => this.isClosed,
+			registerDomEvent: (el, type, callback) => {
+				this.registerDomEvent(el, type as 'pointerdown', (event: Event) => callback(event));
+			},
+			openNote: (path) => this.openNote(path),
+			setFeedback: (message) => this.setFeedback(message),
+		}, parent);
+	}
+
+	private renderMaterialsLayer(parent: HTMLElement): void {
+		renderMaterialsPage({
+			app: this.app,
+			isClosed: () => this.isClosed,
+			registerDomEvent: (el, type, callback) => {
+				this.registerDomEvent(el, type as 'pointerdown', (event: Event) => callback(event));
+			},
+			openNote: (path) => this.openNote(path),
+			setFeedback: (message) => this.setFeedback(message),
+		}, parent);
+	}
+
+	private renderContentCenter(parent: HTMLElement): void {
+		renderContentPage({
+			app: this.app,
+			searchService: this.searchService,
+			contentDraft: this.contentDraft,
+			isClosed: () => this.isClosed,
+			registerDomEvent: (el, type, callback) => {
+				this.registerDomEvent(el, type as 'pointerdown', (event: Event) => callback(event));
+			},
+			openNote: (path) => this.openNote(path),
+			setFeedback: (message) => this.setFeedback(message),
+		}, parent);
+	}
+
 	private async generateProjectReport(context: RequestContext): Promise<string> {
 		const projectState = { projectListEl: this.projectListEl, projectTrackerBusy: this.projectTrackerBusy };
 		return generateProjectReport(this.buildProjectHost(projectState), context);
@@ -1463,6 +1567,7 @@ this.registerDomEvent(button, 'click', () => {
 			}
 		} finally {
 			button.disabled = false;
+			button.removeClass('is-spinning');
 		}
 	}
 
@@ -1691,3 +1796,12 @@ this.registerDomEvent(button, 'click', () => {
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null;
 }
+
+
+
+
+
+
+
+
+

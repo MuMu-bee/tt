@@ -15,6 +15,7 @@ import { VaultContextService } from './services/vaultContext';
 import { DashboardService } from './services/dashboardService';
 import { ProjectTracker } from './services/projectTracker';
 import { ProjectReportService } from './services/projectReportService';
+import { ContentDraftService } from './services/contentDraftService';
 import { VisionService } from './services/visionService';
 import { ResearchService } from './services/researchService';
 import { MemoryPublishService } from './services/memoryPublishService';
@@ -61,6 +62,7 @@ export default class AgentDashboardPlugin extends Plugin {
 		void lifecycle.rebuild(createRequestContext('background-task')).catch(() => undefined);
 		const model = new OpenAiModel(this.settings.agent);
 		const actionService = new AgentActionService(this.app, dashboardService, model, runtime.workbenchWrite);
+		const contentDraft = new ContentDraftService(model, runtime.workbenchWrite);
 		const memoryStorage = new VaultMemoryStorage(this.app);
 		const conversationStore = new ConversationStore(memoryStorage);
 		const atomStore = new AtomStore(memoryStorage);
@@ -134,6 +136,7 @@ export default class AgentDashboardPlugin extends Plugin {
 				patrolService,
 				chatService,
 				runtime.workbenchWrite,
+				contentDraft,
 				() => { new ProjectTrackerSettingsModal(this.app, this).open(); },
 			),
 		);

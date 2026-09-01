@@ -1,4 +1,4 @@
-import { applyForceStep } from './graphForceLayout';
+import { graphSignature, deterministicInitialPositions } from '../utils/graphLayout';
 
 export interface GraphCanvasNode {
 	id: string;
@@ -17,8 +17,15 @@ export interface GraphCanvasDeps {
 	openPath: (path: string) => Promise<void>;
 	setFeedback: (message: string) => void;
 	onRefresh: (refresh: () => void) => void;
+	onRelayout: (relayout: () => void) => void;
 }
 
+/**
+ * 知识星图(纯静态版,2026-08-27 按用户要求重写):
+ * - 完全没有动力学/动画循环/rAF 常驻:打开就是一张定型图,布局一次算完(确定性),永不自行变化。
+ * - 交互仅保留:悬停高亮+提示、点击打开、搜索定位、拖拽单节点(松手原地停,无回弹)。
+ * - 「重排」= 按新种子立即重画(瞬时,无过渡)。
+ */
 export function renderGraphCanvas(
 	canvas: HTMLCanvasElement,
 	nodes: GraphCanvasNode[],
@@ -31,36 +38,18 @@ export function renderGraphCanvas(
 	const ctx = canvas.getContext('2d');
 	if (!ctx) return;
 
-	const typeColors: Record<string, string> = {
-		wiki: '#8b5cf6',
-		raw: '#10b981',
-		inbox: '#f59e0b',
-		note: '#3b82f6',
-	};
+	/* P0-4: 明/暗主题调色板 */
+	const darkTheme = typeof document !== 'undefined' && document.body.classList.contains('theme-dark');
+	const typeColors: Record<string, string> = darkTheme
+		? { wiki: '#a78bfa', raw: '#34d399', inbox: '#fbbf24', note: '#60a5fa' }
+		: { wiki: '#8b5cf6', raw: '#10b981', inbox: '#f59e0b', note: '#3b82f6' };
 
-	const positions = new Map<string, { x: number; y: number; vx: number; vy: number; r: number }>();
+	const positions = new Map<string, { x: number; y: number; r: number }>();
 	const width = (): number => container.clientWidth;
 	const height = (): number => container.clientHeight;
-	let initialized = false;
-	let area = 80;
-
-	const initializePositions = (): void => {
-		if (positions.size > 0) return;
-		const w = Math.max(1, width());
-		const h = Math.max(1, height());
-		area = nodes.length > 0 ? Math.sqrt((w * h) / nodes.length) : 80;
-		nodes.forEach((node, index) => {
-			const angle = (index / Math.max(1, nodes.length)) * Math.PI * 2;
-			const radius = Math.min(w, h) * 0.35 * (0.6 + 0.4 * Math.random());
-			positions.set(node.id, {
-				x: w / 2 + Math.cos(angle) * radius,
-				y: h / 2 + Math.sin(angle) * radius,
-				vx: 0,
-				vy: 0,
-				r: Math.max(5, Math.min(16, 6 + Math.sqrt(node.degree) * 2)),
-			});
-		});
-	};
+	let signature = '';
+	let seedOffset = 0;
+	let sizeReady = false;
 
 	const DPR = window.devicePixelRatio || 1;
 	const resize = (): void => {
@@ -72,8 +61,6 @@ export function renderGraphCanvas(
 
 	let dragId: string | null = null;
 	let hoverId: string | null = null;
-	let animationFrame = 0;
-	let running = true;
 
 	const nodeAt = (mx: number, my: number): string | null => {
 		let best: string | null = null;
@@ -83,12 +70,6 @@ export function renderGraphCanvas(
 			if (d < bestDist) { bestDist = d; best = id; }
 		});
 		return best;
-	};
-
-	const step = (): void => {
-		const valid: Array<{ id: string; pos: { x: number; y: number; vx: number; vy: number; r: number } }> = [];
-		positions.forEach((pos, id) => valid.push({ id, pos }));
-		applyForceStep(valid, edges, area, width(), height(), dragId);
 	};
 
 	const draw = (): void => {
@@ -124,47 +105,56 @@ export function renderGraphCanvas(
 			const pos = positions.get(hoverId);
 			if (node && pos) {
 				ctx.font = '12px sans-serif';
-				ctx.fillStyle = 'rgba(30,30,30,0.9)';
-				ctx.fillText(node.title, pos.x + pos.r + 4, pos.y + 4);
+				ctx.fillStyle = darkTheme ? 'rgba(232,230,227,0.92)' : 'rgba(30,30,30,0.9)';
+				const labelX = pos.x + pos.r + 4;
+				ctx.fillText(node.title, Math.min(labelX, Math.max(4, width() - 100)), pos.y + 4);
 			}
 		}
 	};
 
-	let iterations = 0;
-	const loop = (): void => {
-		if (!running || !canvas.isConnected) {
-			running = false;
-			if (animationFrame) window.cancelAnimationFrame(animationFrame);
-			return;
-		}
-		if (!initialized) {
-			if (width() === 0 || height() === 0) {
-				animationFrame = window.requestAnimationFrame(loop);
-				return;
-			}
-			resize();
-			initializePositions();
-			initialized = true;
-			iterations = 0;
-		}
-		if (iterations < 200 || dragId !== null) {
-			step();
-			iterations += 1;
-			draw();
-			animationFrame = window.requestAnimationFrame(loop);
-		} else {
-			draw();
-		}
+	/** 一次性确定性布局(按类型分圈、组内按度数排序),无物理、无动画。 */
+	const buildLayout = (w: number, h: number): void => {
+		positions.clear();
+		const init = deterministicInitialPositions(nodes, w, h, seedOffset);
+		init.forEach((pos, id) => positions.set(id, { x: pos.x, y: pos.y, r: pos.r }));
+		signature = graphSignature(nodes, edges);
 	};
-	loop();
+
+	const ensureLayout = (): void => {
+		const w = width();
+		const h = height();
+		if (w === 0 || h === 0) return;
+		resize();
+		const nextSig = graphSignature(nodes, edges);
+		if (sizeReady && nextSig === signature) { draw(); return; }
+		sizeReady = true;
+		buildLayout(w, h);
+		draw();
+	};
+
+	/* 首次就绪:等容器有尺寸后画一次;切换页面由 onRefresh(showPage 触发)兜底 */
+	if (width() > 0 && height() > 0) {
+		ensureLayout();
+	} else {
+		let tries = 0;
+		const tryInit = (): void => {
+			tries += 1;
+			if (width() > 0 && height() > 0) { ensureLayout(); return; }
+			if (tries < 30) window.requestAnimationFrame(tryInit);
+		};
+		window.requestAnimationFrame(tryInit);
+	}
 
 	deps.onRefresh((): void => {
-		resize();
-		if (initialized) {
-			positions.clear();
-			initializePositions();
-			iterations = 0;
-			loop();
+		/* 同签名(数据没变):只重绘;数据变了:静默换布局。绝无动画。 */
+		ensureLayout();
+	});
+
+	deps.onRelayout((): void => {
+		seedOffset += 1;
+		if (sizeReady) {
+			buildLayout(width(), height());
+			draw();
 		}
 	});
 
@@ -176,34 +166,41 @@ export function renderGraphCanvas(
 	deps.registerDomEvent(canvas, 'pointerdown', (event: Event) => {
 		const { x, y } = toLocal(event as PointerEvent);
 		dragId = nodeAt(x, y);
-		if (dragId) {
-			canvas.setPointerCapture((event as PointerEvent).pointerId);
-			iterations = 0;
-			loop();
-		}
+		if (dragId) canvas.setPointerCapture((event as PointerEvent).pointerId);
 	});
+
 	deps.registerDomEvent(canvas, 'pointermove', (event: Event) => {
 		const { x, y } = toLocal(event as PointerEvent);
 		if (dragId) {
 			const pos = positions.get(dragId);
-			if (pos) { pos.x = x; pos.y = y; }
+			if (pos) { pos.x = x; pos.y = y; draw(); }
 		} else {
 			hoverId = nodeAt(x, y);
 			canvas.style.cursor = hoverId ? 'pointer' : 'default';
 			draw();
 		}
 	});
+
 	deps.registerDomEvent(canvas, 'pointerup', () => {
-		if (!dragId) return;
+		/* 松手原地停:不做任何回弹动画 */
 		dragId = null;
-		iterations = 0;
-		loop();
+		draw();
 	});
+
 	deps.registerDomEvent(canvas, 'click', (event: Event) => {
 		const { x, y } = toLocal(event as PointerEvent);
 		const id = nodeAt(x, y);
 		if (!id) return;
 		void deps.openPath(id);
+	});
+
+	/* P2-7: 键盘可达——canvas 聚焦时 Enter 打开当前定位(搜索/hover)节点 */
+	deps.registerDomEvent(canvas, 'keydown', (event: Event) => {
+		const ke = event as KeyboardEvent;
+		if (ke.key === 'Enter' && hoverId) {
+			ke.preventDefault();
+			void deps.openPath(hoverId);
+		}
 	});
 
 	deps.registerDomEvent(searchInput, 'input', () => {
@@ -216,5 +213,8 @@ export function renderGraphCanvas(
 		draw();
 	});
 
-	deps.registerDomEvent(window, 'resize', resize);
+	deps.registerDomEvent(window, 'resize', () => {
+		resize();
+		draw();
+	});
 }

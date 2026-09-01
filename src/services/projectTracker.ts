@@ -21,6 +21,7 @@ import {
 	parseRepoFullName,
 	parseRepoInfo,
 	parseReleases,
+	type ReleaseNote,
 	type RepoRef,
 } from '../application/githubTracker';
 
@@ -58,6 +59,12 @@ function apiHeaders(token?: string): Record<string, string> {
  * Fetches recent activity for tracked GitHub repositories and keeps the
  * incremental baseline (lastSeenAt / knownReleaseTags) in CacheStore.
  */
+
+export interface ReleaseNotesCacheEntry {
+	fingerprint: string;
+	notes: ReleaseNote[];
+	generatedAt?: string;
+}
 export class ProjectTracker {
 	private readonly cache: CacheStore;
 	private settings: ProjectTrackerSettings;
@@ -123,6 +130,16 @@ export class ProjectTracker {
 	async writeSummary(repo: string, summary: string, version?: string): Promise<void> {
 		const value: ProjectSummary = { text: summary, version, generatedAt: new Date().toISOString() };
 		await this.cache.write('summary-' + repo, value);
+	}
+
+	async readReleaseNotes(repo: string): Promise<ReleaseNotesCacheEntry | null> {
+		const entry = await this.cache.read<ReleaseNotesCacheEntry>('release-notes-' + repo);
+		return entry?.data ?? null;
+	}
+
+	async writeReleaseNotes(repo: string, fingerprint: string, notes: ReleaseNote[]): Promise<void> {
+		const value: ReleaseNotesCacheEntry = { fingerprint, notes, generatedAt: new Date().toISOString() };
+		await this.cache.write('release-notes-' + repo, value);
 	}
 
 	async refresh(repo: string, force = false): Promise<RepoSnapshot> {
@@ -272,3 +289,5 @@ export class ProjectTracker {
 		};
 	}
 }
+
+
